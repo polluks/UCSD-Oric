@@ -23,9 +23,20 @@ Implemented / in progress:
 - Partial WD1793 FDC, console, and BIOS bring-up in `src/bios.asm`
 - UCSD p-System volume/directory on disk (`ORIC:`, blocks 2-5) with UCSD files installed from block 33: `SYSTEM.PASCAL`, `SYSTEM.COMPILER`, `SYSTEM.EDITOR`, `SYSTEM.FILER`, `SYSTEM.LIBRARY`, `SYSTEM.MISCINFO` (patched for 28-line console), `SYSTEM.CHARSET`, `SYSTEM.SYNTAX`
 - p-code/CSP dispatch fixes: RTS return-address `handler_addr-1`/`csp_return-1` convention; `boot_pcode` bring-up stub uses `STO (ptr,val)`
+- p-code/CSP data-move + control-flow implementation (in progress in `src/bios.asm`): frame helpers (`trvstat`, `get_seg_addr`, `call_setup`, `patch_local`, `patch_global`, `patch_base`, `patch_intermediate`), call/return (`P_CXP/P_CGP/P_CLP/P_CBP/P_CIP/P_RNP/P_RBP`), data moves (`P_LOD/P_STR/P_LDA/P_LDE/P_STE/P_LDM/P_STM/P_MOV`) implemented against the annotated p-machine reference (`/tmp/opencode/pmach13.txt`).
+
+### This session's verified/corrected p-machine behaviors (src/bios.asm)
+
+- `patch_intermediate`: walk the static chain checking the **current** frame's `MSJTAB` (procedure number/lex level) **before** following `MSDYN` to the caller frame; on match load `MSSTAT` from `MSDYN`.
+- Data-move addressing bias: `P_STL` / `P_SRO` now add the `+10` activation-record data-area bias to the data pointer before accessing/storing the word.
+- `P_MOV` (DOMOV): copies `BIG` bytes with a single-byte-per-iteration loop (reference `DOMOV` copies the full byte count, not 2x words).
+- `P_UJP`: jump semantics corrected/verified against reference: operand offset is relative to the byte **after** the operand; implementation keeps `IPC` pointing at the operand (post-MAINLOOP-increment) and targets `operand_addr + 1 + offset`. Negative offsets resolve through the jump table (`JTAB + signed offset`, stored word subtracted) per the `INJTAB` path.
+- `boot_pcode` bring-up echo loop: `UJP` offset corrected to `-16` (`$F0`) since the offset is relative to the byte after the operand.
+- `do_SLDC` (short load constant): now pushes high byte then low byte (`hi=0`, `lo=value`) like all other stack-push sites; previously it pushed low-then-high (byte-swapped), which silently broke `STO` in the boot stub.
 
 Known issues / TODO:
 - Boot handoff is now traced end-to-end on Oricutron: the ROM enters at `$024A`, the relocated loader reaches `COLD` (`$C152`), and no loader error marker is raised. A usable p-System prompt is still not reached because of the p-machine/CSP gaps below.
+- Bring-up echo loop: `boot_pcode` (starts at `$DE75`) is executing; `STO`/`SLDC` now push/store correctly (`$0070` = `'!'`), echo loop `UJP` offset fixed (`$F0`), and the run was re-verified to reach the echo loop after the fixes.
 - Many p-code opcodes are stubs (`jmp MAINLOOP`), including procedure/call/return/segment/data-move ops (e.g. `CXP/CGP/CIP/CLP/CBP/RNP/RBP`, `LOD/STR/LDA/STE/LDE/LDM/STM/MOV`, `XJP/LDP/STP/IXP/IXS`, `ADJ/SAS/LPA/EFJ/NFJ`, real/set/other ops)
 - CSP catch-all/stubs remain (`csp_unimpl` for `SCN,13,14,ULS,SIN,COS,LOG,ATAN,LN,EXP,SQRT,POT`, and stubbed behaviors such as `TRS/LDS/TNC/RND`)
 - p-machine/runtime and segment-loading integration incomplete for running UCSD system files; no UCSD `SYSTEM.ORIC` file on the UCSD volume

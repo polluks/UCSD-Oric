@@ -44,6 +44,18 @@ csp_ret:    .res 2
 dsk_buf:    .res 2
 cur_trk:    .res 1
 
+; p-machine call/frame helpers
+trv_prev:   .res 2          ; static-chain walk pointer
+call_dict:  .res 2          ; procedure dictionary entry
+call_attr:  .res 2          ; procedure attribute table (data-size field)
+call_newkp: .res 2          ; new markstack base
+call_dest:  .res 2          ; parameter destination (newkp + 12)
+call_seg:   .res 2          ; resolved segment address
+call_tmp:   .res 2
+call_proc:  .res 1
+call_segno: .res 1
+call_count: .res 2
+
 ;===============================================================================
 ; BIOS segment ($C000-$CFFF)
 ;===============================================================================
@@ -746,9 +758,11 @@ MAINLOOP:
 :   rts
 
 do_SLDC:
+    tax                     ; save constant
+    tya                     ; high byte = 0
     pha
-    tya
-    pha                     ; push 16-bit constant (hi=0, lo=value)
+    txa                     ; low byte = constant (top of stack)
+    pha
     inc     IPC
     bne     :+
     inc     IPC+1
@@ -760,7 +774,7 @@ do_SLDL_op:
     sbc     #$D7            ; A = 1..16
     asl     a               ; word offset
     clc
-    adc     #12             ; local area base (MSCW-relative)
+    adc     #11             ; high byte of MP+10+2*n
     tay
     lda     (MP), y
     pha
@@ -778,7 +792,7 @@ do_SLDO_op:
     sbc     #$E7            ; A = 1..16
     asl     a
     clc
-    adc     #12             ; global area base
+    adc     #11             ; high byte of BASE+10+2*n
     tay
     lda     (BASE), y
     pha
@@ -862,27 +876,41 @@ do_UJP:
     ldy     #0
     lda     (IPC), y
     bmi     @jt_jump
+    ; short forward jump: target = (operand address + 1) + offset
     clc
     adc     IPC
-    sta     IPC
-    bcc     :+
-    inc     IPC+1
-:   jmp     MAINLOOP
-@jt_jump:
-    and     #$7F
-    asl     a
-    tay
-    lda     (JTAB), y
     sta     int_tmp
-    iny
-    lda     (JTAB), y
+    lda     IPC+1
+    adc     #0
     sta     int_tmp+1
-    sec
+    clc
     lda     int_tmp
-    sbc     JTAB
+    adc     #1
     sta     IPC
     lda     int_tmp+1
-    sbc     JTAB+1
+    adc     #0
+    sta     IPC+1
+    jmp     MAINLOOP
+@jt_jump:
+    ; long jump: Z = JTAB + (signed operand), then IPC = Z - word@Z
+    clc
+    adc     JTAB
+    sta     int_tmp
+    lda     #$FF
+    adc     JTAB+1
+    sta     int_tmp+1
+    ldy     #0
+    lda     (int_tmp), y
+    sta     int_ptr
+    iny
+    lda     (int_tmp), y
+    sta     int_ptr+1
+    sec
+    lda     int_tmp
+    sbc     int_ptr
+    sta     IPC
+    lda     int_tmp+1
+    sbc     int_ptr+1
     sta     IPC+1
     jmp     MAINLOOP
 
@@ -1059,6 +1087,13 @@ P_SRO:
     txa
     adc     BASE+1
     sta     int_ptr+1
+    clc
+    lda     int_ptr
+    adc     #10
+    sta     int_ptr
+    bcc     :+
+    inc     int_ptr+1
+:
     pla
     ldy     #0
     sta     (int_ptr), y
@@ -1074,12 +1109,19 @@ P_LAO:
     jsr     get_big
     clc
     tya
-    adc     #10
-    pha
+    adc     BASE
+    sta     int_tmp
     txa
     adc     BASE+1
+    sta     int_tmp+1
+    clc
+    lda     int_tmp
+    adc     #10
+    sta     int_tmp
+    lda     int_tmp+1
+    adc     #0
     pha
-    lda     #0
+    lda     int_tmp
     pha
     jmp     MAINLOOP
 
@@ -1115,6 +1157,13 @@ P_STL:
     txa
     adc     MP+1
     sta     int_ptr+1
+    clc
+    lda     int_ptr
+    adc     #10
+    sta     int_ptr
+    bcc     :+
+    inc     int_ptr+1
+:
     pla
     ldy     #0
     sta     (int_ptr), y
@@ -1124,33 +1173,765 @@ P_STL:
     jmp     MAINLOOP
 
 ;===============================================================================
-; CXP - Call External Procedure
+; Procedure call helpers
+;===============================================================================
+
+; trvstat - traverse X static links starting at MP, leaving the result in
+; trv_prev. This mirrors the Apple II p-machine TRVSTAT routine.
+trvstat:
+    lda     MP
+    sta     trv_prev
+    lda     MP+1
+    sta     trv_prev+1
+    cpx     #0
+    beq     @done
+@loop:
+    ldy     #0
+    lda     (trv_prev), y
+    sta     call_tmp
+    iny
+    lda     (trv_prev), y
+    sta     trv_prev+1
+    lda     call_tmp
+    sta     trv_prev
+    dex
+    bne     @loop
+@done:
+    rts
+
+; get_seg_addr - resolve a segment number to its base address.  $FF means the
+; caller is in the same segment; every other number indexes SEG_TABLE.
+; (No external segment loader is implemented yet.)
+get_seg_addr:
+    cmp     #$FF
+    beq     @current
+    asl     a
+    tay
+    lda     SEG_TABLE, y
+    sta     call_seg
+    iny
+    lda     SEG_TABLE, y
+    sta     call_seg+1
+    rts
+@current:
+    lda     SEG
+    sta     call_seg
+    lda     SEG+1
+    sta     call_seg+1
+    rts
+
+; call_setup - build an activation record for call_proc/call_segno.
+; Returns C=0 on success, C=1 on an error (XEQERR is set).
+call_setup:
+    lda     call_segno
+    jsr     get_seg_addr
+
+    ; procedure dictionary entry: segbase - 2*procnum
+    sec
+    lda     call_seg
+    sbc     call_proc
+    sta     call_dict
+    lda     call_seg+1
+    sbc     #0
+    sta     call_dict+1
+    sec
+    lda     call_dict
+    sbc     call_proc
+    sta     call_dict
+    lda     call_dict+1
+    sbc     #0
+    sta     call_dict+1
+
+    ; attribute table: dictionary entry - [dictionary entry]
+    ldy     #0
+    lda     (call_dict), y
+    sta     call_tmp
+    iny
+    lda     (call_dict), y
+    sta     call_tmp+1
+    sec
+    lda     call_dict
+    sbc     call_tmp
+    sta     call_attr
+    lda     call_dict+1
+    sbc     call_tmp+1
+    sta     call_attr+1
+
+    ; A zero procedure number marks an assembly-language routine.  Those need
+    ; the native routine table, which is not wired up yet.
+    ldy     #0
+    lda     (call_attr), y
+    bne     @pcode
+    lda     #ERR_NOPROC
+    sta     XEQERR
+    lda     #0
+    sta     XEQERR+1
+    sec
+    rts
+
+@pcode:
+    ; call_attr now points at the data-size field:
+    ;   +0 data size, +2 parameter size, +6 entry pointer, +8 proc number
+    sec
+    lda     call_attr
+    sbc     #8
+    sta     call_attr
+    lda     call_attr+1
+    sbc     #0
+    sta     call_attr+1
+
+    ; newkp = KP - data size - parameter size - 12 (markstack)
+    ldy     #0
+    lda     KP
+    sec
+    sbc     (call_attr), y
+    sta     call_newkp
+    iny
+    lda     KP+1
+    sbc     (call_attr), y
+    sta     call_newkp+1
+    iny
+    lda     call_newkp
+    sec
+    sbc     (call_attr), y
+    sta     call_newkp
+    iny
+    lda     call_newkp+1
+    sbc     (call_attr), y
+    sta     call_newkp+1
+    sec
+    lda     call_newkp
+    sbc     #12
+    sta     call_newkp
+    lda     call_newkp+1
+    sbc     #0
+    sta     call_newkp+1
+
+    sec
+    lda     call_newkp
+    sbc     NP
+    lda     call_newkp+1
+    sbc     NP+1
+    bcs     @have_space
+    jmp     @overflow
+@have_space:
+
+    ; parameters live immediately above the 12-byte markstack
+    clc
+    lda     call_newkp
+    adc     #12
+    sta     call_dest
+    lda     call_newkp+1
+    adc     #0
+    sta     call_dest+1
+
+    ; +0/+1 MSSTAT is patched by the individual call opcode
+    ldy     #2                      ; MSDYN
+    lda     MP
+    sta     (call_newkp), y
+    iny
+    lda     MP+1
+    sta     (call_newkp), y
+    iny
+    lda     JTAB                    ; MSJTAB
+    sta     (call_newkp), y
+    iny
+    lda     JTAB+1
+    sta     (call_newkp), y
+    iny
+    lda     SEG                     ; MSSEG
+    sta     (call_newkp), y
+    iny
+    lda     SEG+1
+    sta     (call_newkp), y
+    iny
+    lda     IPC                     ; MSIPC (return address)
+    sta     (call_newkp), y
+    iny
+    lda     IPC+1
+    sta     (call_newkp), y
+
+    ; copy parameters from the evaluation stack into the new frame
+    ldy     #0
+    ldx     call_attr+2
+    beq     @no_params
+@param_loop:
+    pla
+    sta     (call_dest), y
+    iny
+    dex
+    bne     @param_loop
+@no_params:
+
+    ; save the 6502 stack pointer now that the parameters have been popped
+    tsx
+    txa
+    ldy     #10
+    sta     (call_newkp), y
+
+    ; save STRP/KP just below the markstack, then move KP down
+    sec
+    lda     call_newkp
+    sbc     #4
+    sta     call_tmp
+    lda     call_newkp+1
+    sbc     #0
+    sta     call_tmp+1
+    ldy     #0
+    lda     STRP
+    sta     (call_tmp), y
+    iny
+    lda     STRP+1
+    sta     (call_tmp), y
+    iny
+    lda     KP
+    sta     (call_tmp), y
+    iny
+    lda     KP+1
+    sta     (call_tmp), y
+    lda     call_tmp
+    sta     KP
+    lda     call_tmp+1
+    sta     KP+1
+
+    ; IPC = entry pointer - [entry pointer]
+    lda     call_attr
+    clc
+    adc     #6
+    sta     call_dict
+    lda     call_attr+1
+    adc     #0
+    sta     call_dict+1
+    ldy     #0
+    lda     (call_dict), y
+    sta     call_tmp
+    iny
+    lda     (call_dict), y
+    sta     call_tmp+1
+    sec
+    lda     call_dict
+    sbc     call_tmp
+    sta     IPC
+    lda     call_dict+1
+    sbc     call_tmp+1
+    sta     IPC+1
+
+    lda     call_newkp
+    sta     MP
+    lda     call_newkp+1
+    sta     MP+1
+    lda     call_attr
+    clc
+    adc     #8
+    sta     JTAB
+    lda     call_attr+1
+    adc     #0
+    sta     JTAB+1
+    lda     #0
+    sta     STRP
+    sta     STRP+1
+    lda     call_seg
+    sta     SEG
+    lda     call_seg+1
+    sta     SEG+1
+    clc
+    rts
+
+@overflow:
+    lda     #ERR_STKOVFL
+    sta     XEQERR
+    lda     #0
+    sta     XEQERR+1
+    sec
+    rts
+
+; Static-link patchers used after call_setup.
+patch_local:
+    ldy     #2                      ; inherit MSDYN as MSSTAT
+    lda     (MP), y
+    ldy     #0
+    sta     (MP), y
+    ldy     #3
+    lda     (MP), y
+    ldy     #1
+    sta     (MP), y
+    rts
+
+patch_global:
+    ldy     #0
+    lda     BASE
+    sta     (MP), y
+    iny
+    lda     BASE+1
+    sta     (MP), y
+    rts
+
+patch_base:
+    lda     BASE+1                  ; save BASE on the evaluation stack
+    pha
+    lda     BASE
+    pha
+    tsx                             ; saved SP now includes the saved BASE
+    txa
+    ldy     #10
+    sta     (MP), y
+    ldy     #0
+    lda     (BASE), y               ; inherit the base frame's static link
+    sta     (MP), y
+    iny
+    lda     (BASE), y
+    sta     (MP), y
+    lda     MP
+    sta     BASE
+    sta     STKBASE
+    lda     MP+1
+    sta     BASE+1
+    sta     STKBASE+1
+    rts
+
+patch_intermediate:
+    lda     call_attr+9             ; proc number high byte = lexical level
+    sec
+    sbc     #1
+    sta     call_count              ; target lexical level
+    lda     MP
+    sta     trv_prev
+    lda     MP+1
+    sta     trv_prev+1
+@check:
+    ldy     #4                      ; MSJTAB saved in this frame
+    lda     (trv_prev), y
+    sta     call_tmp
+    iny
+    lda     (trv_prev), y
+    sta     call_tmp+1
+    ldy     #1                      ; high byte of its proc number (lex level)
+    lda     (call_tmp), y
+    cmp     call_count
+    beq     @found
+
+    ldy     #2                      ; follow MSDYN to the caller frame
+    lda     (trv_prev), y
+    sta     call_tmp
+    iny
+    lda     (trv_prev), y
+    sta     trv_prev+1
+    lda     call_tmp
+    sta     trv_prev
+    lda     trv_prev
+    ora     trv_prev+1
+    beq     @fallback
+    jmp     @check
+@found:
+    ldy     #2                      ; use the found frame's dynamic link
+    lda     (trv_prev), y
+    sta     (MP), y
+    iny
+    lda     (trv_prev), y
+    sta     (MP), y
+    rts
+@fallback:
+    ldy     #2                      ; inherit MSDYN as MSSTAT
+    lda     (MP), y
+    ldy     #0
+    sta     (MP), y
+    ldy     #3
+    lda     (MP), y
+    ldy     #1
+    sta     (MP), y
+    rts
+
+;===============================================================================
+; Procedure call opcodes
 ;===============================================================================
 P_CXP:
+    ldy     #0
+    lda     (IPC), y                ; UB1 = segment number
+    sta     call_segno
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    ldy     #0
+    lda     (IPC), y                ; UB2 = procedure number
+    sta     call_proc
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    jsr     call_setup
+    bcc     @ok
     jmp     MAINLOOP
+@ok:
+    lda     call_attr+9
+    beq     @base
+    bmi     @base
+    jmp     patch_intermediate
+@base:
+    jmp     patch_base
 
-;===============================================================================
-; CGP - Call Global Procedure
-;===============================================================================
 P_CGP:
+    ldy     #0
+    lda     (IPC), y
+    sta     call_proc
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    lda     #$FF
+    sta     call_segno
+    jsr     call_setup
+    bcc     @ok
     jmp     MAINLOOP
+@ok:
+    jmp     patch_global
+
+P_CLP:
+    ldy     #0
+    lda     (IPC), y
+    sta     call_proc
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    lda     #$FF
+    sta     call_segno
+    jsr     call_setup
+    bcc     @ok
+    jmp     MAINLOOP
+@ok:
+    jmp     patch_local
+
+P_CBP:
+    ldy     #0
+    lda     (IPC), y
+    sta     call_proc
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    lda     #$FF
+    sta     call_segno
+    jsr     call_setup
+    bcc     @ok
+    jmp     MAINLOOP
+@ok:
+    jmp     patch_base
+
+P_CIP:
+    ldy     #0
+    lda     (IPC), y
+    sta     call_proc
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    lda     #$FF
+    sta     call_segno
+    jsr     call_setup
+    bcc     @ok
+    jmp     MAINLOOP
+@ok:
+    jmp     patch_intermediate
 
 ;===============================================================================
-; RNP - Return Non-Base Procedure
+; Return common code.  A holds DB (number of words returned).
 ;===============================================================================
+return_common:
+    sta     call_count
+    sec
+    lda     MP
+    sbc     #4
+    sta     call_tmp
+    lda     MP+1
+    sbc     #0
+    sta     call_tmp+1
+    ldy     #0
+    lda     (call_tmp), y
+    sta     STRP
+    iny
+    lda     (call_tmp), y
+    sta     STRP+1
+    iny
+    lda     (call_tmp), y
+    sta     KP
+    iny
+    lda     (call_tmp), y
+    sta     KP+1
+
+    lda     call_count
+    beq     @no_result
+    asl     a
+    clc
+    adc     #11
+    tay
+@result_loop:
+    lda     (MP), y
+    pha
+    dey
+    cpy     #11
+    bne     @result_loop
+@no_result:
+    ldy     #6
+    lda     (MP), y
+    sta     SEG
+    iny
+    lda     (MP), y
+    sta     SEG+1
+    ldy     #4
+    lda     (MP), y
+    sta     JTAB
+    iny
+    lda     (MP), y
+    sta     JTAB+1
+    ldy     #8
+    lda     (MP), y
+    sta     IPC
+    iny
+    lda     (MP), y
+    sta     IPC+1
+    ldy     #2
+    lda     (MP), y
+    sta     call_tmp
+    iny
+    lda     (MP), y
+    sta     MP+1
+    lda     call_tmp
+    sta     MP
+    jmp     MAINLOOP
+
 P_RNP:
-    jmp     MAINLOOP
+    ldy     #10
+    lda     (MP), y
+    tax
+    txs
+    ldy     #0
+    lda     (IPC), y
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    jmp     return_common
 
-;===============================================================================
-; RBP - Return Base Procedure
-;===============================================================================
 P_RBP:
-    jmp     MAINLOOP
+    ldy     #10
+    lda     (MP), y
+    tax
+    txs
+    pla                             ; restore BASE saved by CBP
+    sta     BASE
+    sta     STKBASE
+    pla
+    sta     BASE+1
+    sta     STKBASE+1
+    ldy     #0
+    lda     (IPC), y
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    jmp     return_common
 
 ;===============================================================================
-; MOV - Move Words
+; Data movement opcodes
 ;===============================================================================
+
+; LOD DB,B / STR DB,B / LDA DB,B share static-chain address calculation.
+; int_ptr is left pointing at MP+B+10 (the addressed data word).
+lod_str_addr:
+    ldy     #0
+    lda     (IPC), y                ; DB (levels to traverse)
+    tax
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    jsr     trvstat
+    jsr     get_big
+    clc
+    tya
+    adc     trv_prev
+    sta     int_ptr
+    txa
+    adc     trv_prev+1
+    sta     int_ptr+1
+    clc
+    lda     int_ptr
+    adc     #10
+    sta     int_ptr
+    bcc     :+
+    inc     int_ptr+1
+:
+    rts
+
+P_LOD:
+    jsr     lod_str_addr
+    ldy     #1
+    lda     (int_ptr), y
+    pha
+    dey
+    lda     (int_ptr), y
+    pha
+    jmp     MAINLOOP
+
+P_STR:
+    jsr     lod_str_addr
+    pla
+    ldy     #0
+    sta     (int_ptr), y
+    pla
+    iny
+    sta     (int_ptr), y
+    jmp     MAINLOOP
+
+P_LDA:
+    jsr     lod_str_addr
+    lda     int_ptr+1
+    pha
+    lda     int_ptr
+    pha
+    jmp     MAINLOOP
+
+; LDE UB,B / STE UB,B share the segment-table address calculation.
+lde_ste_addr:
+    ldy     #0
+    lda     (IPC), y                ; UB (segment number)
+    sta     call_segno
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    lda     call_segno
+    jsr     get_seg_addr
+    jsr     get_big
+    clc
+    tya
+    adc     call_seg
+    sta     int_ptr
+    txa
+    adc     call_seg+1
+    sta     int_ptr+1
+    rts
+
+P_LDE:
+    jsr     lde_ste_addr
+    ldy     #1
+    lda     (int_ptr), y
+    pha
+    dey
+    lda     (int_ptr), y
+    pha
+    jmp     MAINLOOP
+
+P_STE:
+    jsr     lde_ste_addr
+    pla
+    ldy     #0
+    sta     (int_ptr), y
+    pla
+    iny
+    sta     (int_ptr), y
+    jmp     MAINLOOP
+
+P_LDM:
+    ldy     #0
+    lda     (IPC), y                ; UB = number of words
+    sta     call_tmp
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    asl     a
+    tay
+    pla                             ; source pointer
+    sta     int_ptr
+    pla
+    sta     int_ptr+1
+    ldx     call_tmp
+    beq     @done
+@loop:
+    dey
+    lda     (int_ptr), y
+    pha
+    dey
+    lda     (int_ptr), y
+    pha
+    dex
+    bne     @loop
+@done:
+    jmp     MAINLOOP
+
+P_STM:
+    ldy     #0
+    lda     (IPC), y                ; UB = number of words
+    sta     call_tmp
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    asl     a
+    tay
+    tsx
+    txa
+    clc
+    adc     call_tmp
+    adc     call_tmp
+    tax
+    lda     $0101, x                ; destination pointer below the words
+    sta     int_ptr
+    lda     $0102, x
+    sta     int_ptr+1
+    ldx     call_tmp
+    beq     @pop_ptr
+    ldy     #0
+@loop:
+    pla
+    sta     (int_ptr), y
+    iny
+    pla
+    sta     (int_ptr), y
+    iny
+    dex
+    bne     @loop
+@pop_ptr:
+    pla
+    pla
+    jmp     MAINLOOP
+
 P_MOV:
+    pla                             ; source pointer
+    sta     int_ptr
+    pla
+    sta     int_ptr+1
+    pla                             ; destination pointer
+    sta     int_ptr2
+    pla
+    sta     int_ptr2+1
+    jsr     get_big                 ; BIG = byte count (2 * word count)
+    stx     call_count+1
+    sty     call_count
+@loop:
+    lda     call_count
+    ora     call_count+1
+    beq     @done
+    ldy     #0
+    lda     (int_ptr), y
+    sta     (int_ptr2), y
+    inc     int_ptr
+    bne     :+
+    inc     int_ptr+1
+:
+    inc     int_ptr2
+    bne     :+
+    inc     int_ptr2+1
+:
+    lda     call_count
+    bne     :+
+    dec     call_count+1
+:
+    dec     call_count
+    jmp     @loop
+@done:
     jmp     MAINLOOP
 
 ;===============================================================================
@@ -1295,22 +2076,13 @@ P_SQI:
 P_SQR:
 P_IXS:
 P_UNI:
-P_LDE:
 P_ADJ:
 P_SAS:
 P_LDP:
 P_STP:
-P_LDM:
-P_STM:
 P_IXP:
-P_CIP:
-P_CLP:
-P_CBP:
-P_LOD:
-P_STR:
 P_XJP:
 P_LPA:
-P_STE:
 P_EFJ:
 P_NFJ:
     jmp     MAINLOOP
@@ -1385,17 +2157,11 @@ P_LSA:
 :   jmp     MAINLOOP
 
 P_LAE:
-    ; Load address extended (level, offset) - best-effort, treat like local addr
-    jsr     get_big         ; offset
-    jsr     get_big         ; level/extra (consume if present)
-    clc
-    tya
-    adc     MP
-    sta     int_tmp
-    txa
-    adc     MP+1
+    ; Load address extended (segment number, offset)
+    jsr     lde_ste_addr
+    lda     int_ptr+1
     pha
-    lda     int_tmp
+    lda     int_ptr
     pha
     jmp     MAINLOOP
 
@@ -1543,19 +2309,6 @@ P_LES:
     pha
     jmp     MAINLOOP
 
-P_LDA:
-    jsr     get_big
-    clc
-    tya
-    adc     MP
-    sta     int_tmp
-    txa
-    adc     MP+1
-    pha
-    lda     int_tmp
-    pha
-    jmp     MAINLOOP
-
 P_LLA:
     jsr     get_big
     clc
@@ -1564,6 +2317,13 @@ P_LLA:
     sta     int_tmp
     txa
     adc     MP+1
+    sta     int_tmp+1
+    clc
+    lda     int_tmp
+    adc     #10
+    sta     int_tmp
+    lda     int_tmp+1
+    adc     #0
     pha
     lda     int_tmp
     pha
@@ -2471,9 +3231,9 @@ boot_pcode:
     .byte   $00, $01, $00, $70, $01
     .byte   $9E, $06
     ; UJP back to @loop
-    ; 7 bytes UREAD + 7 bytes UWRITE + 1 byte UJP opcode = 15 from @loop
-    ; Offset = -15 = $F1
-    .byte   $B9, $F1
+    ; UJP offset is relative to the byte after the operand.
+    ; @loop to the operand is 15 bytes, plus one = 16.
+    .byte   $B9, $F0
 
 ;===============================================================================
 ; scan_kbd_full - Full keyboard matrix scan
