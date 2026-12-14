@@ -24,6 +24,7 @@ Implemented / in progress:
 - UCSD p-System volume/directory on disk (`ORIC:`, blocks 2-5) with UCSD files installed from block 33: `SYSTEM.PASCAL`, `SYSTEM.COMPILER`, `SYSTEM.EDITOR`, `SYSTEM.FILER`, `SYSTEM.LIBRARY`, `SYSTEM.MISCINFO` (patched for 28-line console), `SYSTEM.CHARSET`, `SYSTEM.SYNTAX`
 - p-code/CSP dispatch fixes: RTS return-address `handler_addr-1`/`csp_return-1` convention; `boot_pcode` bring-up stub uses `STO (ptr,val)`
 - p-code/CSP data-move + control-flow implementation (in progress in `src/bios.asm`): frame helpers (`trvstat`, `get_seg_addr`, `call_setup`, `patch_local`, `patch_global`, `patch_base`, `patch_intermediate`), call/return (`P_CXP/P_CGP/P_CLP/P_CBP/P_CIP/P_RNP/P_RBP`), data moves (`P_LOD/P_STR/P_LDA/P_LDE/P_STE/P_LDM/P_STM/P_MOV`) implemented against the annotated p-machine reference (`/tmp/opencode/pmach13.txt`).
+- Additional opcodes implemented (best-effort, reference-checked): `IXS` (now validation-only per reference), `EFJ`/`NFJ` (structured compare/jump with `cmp_bytes` helper), `XJP` (case jump), `ADJ` (set adjust/grow-shrink), `SAS` (string assign), `IXP`/`LDP`/`STP` (packed-array indexing and field load/store, with `divmod16`/`mul16_regs`/`get_field_mask` helpers); `FJP` now skips the operand when the condition is false. Still stubbed: `UNI`, `LPA`, and real/set/math/string compare ops beyond the simple integer/byte helpers.
 
 ### This session's verified/corrected p-machine behaviors (src/bios.asm)
 
@@ -37,7 +38,7 @@ Implemented / in progress:
 Known issues / TODO:
 - Boot handoff is now traced end-to-end on Oricutron: the ROM enters at `$024A`, the relocated loader reaches `COLD` (`$C152`), and no loader error marker is raised. A usable p-System prompt is still not reached because of the p-machine/CSP gaps below.
 - Bring-up echo loop: `boot_pcode` (starts at `$DE75`) is executing; `STO`/`SLDC` now push/store correctly (`$0070` = `'!'`), echo loop `UJP` offset fixed (`$F0`), and the run was re-verified to reach the echo loop after the fixes.
-- Many p-code opcodes are stubs (`jmp MAINLOOP`), including procedure/call/return/segment/data-move ops (e.g. `CXP/CGP/CIP/CLP/CBP/RNP/RBP`, `LOD/STR/LDA/STE/LDE/LDM/STM/MOV`, `XJP/LDP/STP/IXP/IXS`, `ADJ/SAS/LPA/EFJ/NFJ`, real/set/other ops)
+- Remaining p-code stubs (`jmp MAINLOOP`) include `UNI`, `LPA`, and most real/set/math/string compare paths (e.g. `ABR/ADR/DIF/DVR/CHK/FLO/FLT/INN/INT/MPR/NGR/SRS/SBR/SGS/SQI/SQR`) beyond the simple integer/byte helpers. `CXP/CGP/CIP/CLP/CBP/RNP/RBP`, data moves, `XJP/IXS/ADJ/EFJ/NFJ`, and packed ops `IXP/LDP/STP/SAS` are implemented but not all exercised by real UCSD segments.
 - CSP catch-all/stubs remain (`csp_unimpl` for `SCN,13,14,ULS,SIN,COS,LOG,ATAN,LN,EXP,SQRT,POT`, and stubbed behaviors such as `TRS/LDS/TNC/RND`)
 - p-machine/runtime and segment-loading integration incomplete for running UCSD system files; no UCSD `SYSTEM.ORIC` file on the UCSD volume
 - Prereleases named `bringup-YYYYMMDD-<short-sha>` track bring-up artifacts for the corresponding `main` commit

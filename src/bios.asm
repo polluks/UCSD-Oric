@@ -862,10 +862,13 @@ P_FJP:
     pla
     and     #1
     beq     @do_jump
-    pla
-    jmp     MAINLOOP
+    pla                             ; discard high byte of condition
+    inc     IPC                     ; skip jump operand
+    bne     :+
+    inc     IPC+1
+:   jmp     MAINLOOP
 @do_jump:
-    pla
+    pla                             ; discard high byte of condition
     jmp     do_UJP
 
 ;===============================================================================
@@ -2074,18 +2077,644 @@ P_SBR:
 P_SGS:
 P_SQI:
 P_SQR:
-P_IXS:
 P_UNI:
-P_ADJ:
-P_SAS:
-P_LDP:
-P_STP:
-P_IXP:
-P_XJP:
 P_LPA:
-P_EFJ:
-P_NFJ:
     jmp     MAINLOOP
+
+;===============================================================================
+; set_exec_error - record an execution error code in XEQERR
+; exec_error     - record the error and resume the main loop
+;===============================================================================
+set_exec_error:
+    sta     XEQERR
+    lda     #0
+    sta     XEQERR+1
+    rts
+
+exec_error:
+    jsr     set_exec_error
+    jmp     MAINLOOP
+
+;===============================================================================
+; IXS - Index String Array
+; TOS is a 1-based index word, TOS-1 a byte pointer to a string whose first
+; byte holds its current length.  The reference checks 1 <= index <= length
+; and leaves both operands on the stack.
+;===============================================================================
+P_IXS:
+    tsx
+    lda     $0102, x                ; index high byte
+    bne     @ixs_error
+    lda     $0101, x                ; index low byte
+    beq     @ixs_error
+    sta     call_tmp
+    ldy     $0103, x                ; string pointer low
+    lda     $0104, x                ; string pointer high
+    sta     int_ptr+1
+    sty     int_ptr
+    ldy     #0
+    lda     call_tmp                ; A=index, compare with string length
+    cmp     (int_ptr), y
+    bcc     @ixs_ok
+    beq     @ixs_ok
+@ixs_error:
+    lda     #ERR_RANGE
+    jmp     exec_error
+@ixs_ok:
+    jmp     MAINLOOP
+
+;===============================================================================
+; SAS - String Assign
+; TOS is either a character (high byte zero) or a string pointer; TOS-1 is
+; the destination byte pointer.  The UB operand is the declared destination
+; size.
+;===============================================================================
+P_SAS:
+    ldy     #0
+    lda     (IPC), y                ; declared destination size
+    sta     call_count
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    pla                             ; source low
+    sta     int_ptr
+    pla                             ; source high
+    sta     int_ptr+1
+    pla                             ; destination low
+    sta     int_ptr2
+    pla                             ; destination high
+    sta     int_ptr2+1
+    lda     int_ptr+1
+    bne     @sas_string
+    lda     int_ptr
+    beq     @sas_overflow
+    ; Single character: store length 1 followed by the character.
+    lda     #1
+    ldy     #0
+    sta     (int_ptr2), y
+    iny
+    lda     int_ptr
+    sta     (int_ptr2), y
+    jmp     MAINLOOP
+@sas_string:
+    ldy     #0
+    lda     (int_ptr), y            ; source length
+    cmp     call_count
+    bcc     @sas_copy
+    beq     @sas_copy
+@sas_overflow:
+    lda     #ERR_STRGOVF
+    jmp     exec_error
+@sas_copy:
+    tay                             ; copy length byte and characters
+@sas_copy_loop:
+    lda     (int_ptr), y
+    sta     (int_ptr2), y
+    dey
+    cpy     #$FF                    ; wrapped from 0 after the last byte
+    bne     @sas_copy_loop
+    jmp     MAINLOOP
+
+;===============================================================================
+; divmod16 - unsigned 16-bit divide
+;   in:  int_tmp/int_tmp+1 = dividend, int_ptr/int_ptr+1 = divisor
+;   out: call_tmp/call_tmp+1 = quotient, int_tmp/int_tmp+1 = remainder
+; Used by IXP (UB1 is an unsigned byte) and by nothing else yet.
+;===============================================================================
+divmod16:
+    lda     int_ptr
+    ora     int_ptr+1
+    bne     @dm_ok
+    lda     #ERR_DIV0
+    jsr     set_exec_error
+    lda     #0
+    sta     int_tmp
+    sta     int_tmp+1
+    sta     call_tmp
+    sta     call_tmp+1
+    rts
+@dm_ok:
+    lda     #0
+    sta     int_tmp2
+    sta     int_tmp2+1
+    sta     call_tmp
+    sta     call_tmp+1
+    lda     #16
+    sta     call_proc
+@dm_loop:
+    asl     call_tmp               ; quotient <<= 1
+    rol     call_tmp+1
+    asl     int_tmp2               ; remainder <<= 1
+    rol     int_tmp2+1
+    asl     int_tmp                ; shift next dividend bit into carry
+    rol     int_tmp+1
+    bcc     @dm_no_bit
+    inc     int_tmp2
+    bne     @dm_no_bit
+    inc     int_tmp2+1
+@dm_no_bit:
+    lda     int_tmp2+1
+    cmp     int_ptr+1
+    bcc     @dm_next
+    bne     @dm_sub
+    lda     int_tmp2
+    cmp     int_ptr
+    bcc     @dm_next
+@dm_sub:
+    sec
+    lda     int_tmp2
+    sbc     int_ptr
+    sta     int_tmp2
+    lda     int_tmp2+1
+    sbc     int_ptr+1
+    sta     int_tmp2+1
+    inc     call_tmp
+    bne     @dm_next
+    inc     call_tmp+1
+@dm_next:
+    dec     call_proc
+    bne     @dm_loop
+    lda     int_tmp2               ; return the remainder in int_tmp
+    sta     int_tmp
+    lda     int_tmp2+1
+    sta     int_tmp+1
+    rts
+
+;===============================================================================
+; IXP - Index Packed Array
+; Operands: UB1 = elements per word, UB2 = field width in bits.
+; Stack (on entry): index word, base word pointer.
+; Stack (on exit):  byte pointer, field width, right bit number.
+;===============================================================================
+P_IXP:
+    ldy     #1
+    lda     (IPC), y                ; UB2: field width
+    sta     call_count
+    dey
+    lda     (IPC), y                ; UB1: elements per word
+    sta     call_tmp
+    inc     IPC                     ; skip both UB operands
+    bne     :+
+    inc     IPC+1
+:
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    pla                             ; index low
+    sta     int_tmp
+    pla                             ; index high
+    sta     int_tmp+1
+    lda     call_tmp
+    sta     int_ptr
+    lda     #0
+    sta     int_ptr+1
+    jsr     divmod16                ; Q=word offset, R=field number
+    asl     call_tmp               ; word offset -> byte offset
+    rol     call_tmp+1
+    pla                             ; base pointer low
+    sta     int_ptr2
+    pla                             ; base pointer high
+    sta     int_ptr2+1
+    clc
+    lda     int_ptr2
+    adc     call_tmp
+    sta     call_dest
+    lda     int_ptr2+1
+    adc     call_tmp+1
+    sta     call_dest+1
+
+    ; Push the three-word packed field pointer: pointer, width, right bit #.
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    lda     #0
+    pha
+    lda     call_count
+    pha
+    lda     call_count
+    sta     int_ptr
+    lda     #0
+    sta     int_ptr+1
+    jsr     mul16_regs              ; right bit number = R * width
+    lda     int_tmp2+1
+    pha
+    lda     int_tmp2
+    pha
+    jmp     MAINLOOP
+
+;===============================================================================
+; packed field masks, indexed by 2*width (matching the Apple II LDF19 table)
+;===============================================================================
+packed_mask_lo:
+    .byte $00, $01, $03, $07, $0F, $1F, $3F, $7F
+    .byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF
+packed_mask_hi:
+    .byte $00, $00, $00, $00, $00, $00, $00, $00
+    .byte $00, $01, $03, $07, $0F, $1F, $3F, $7F, $FF
+
+;===============================================================================
+; get_field_mask - A = field width, returns low/high mask in int_ptr2
+;===============================================================================
+get_field_mask:
+    cmp     #16
+    bcc     @fm_ok
+    lda     #16
+@fm_ok:
+    asl     a
+    tay
+    lda     packed_mask_lo, y
+    sta     int_ptr2
+    lda     packed_mask_hi, y
+    sta     int_ptr2+1
+    rts
+
+;===============================================================================
+; LDP - Load Packed Field
+; Stack: right bit number (word), field width (word), byte pointer (word).
+;===============================================================================
+P_LDP:
+    pla                             ; right bit number low
+    sta     call_tmp
+    pla                             ; right bit number high (ignored)
+    pla                             ; field width low
+    sta     call_count
+    pla                             ; field width high (ignored)
+    pla                             ; pointer low
+    sta     int_ptr
+    pla                             ; pointer high
+    sta     int_ptr+1
+    ldy     #1
+    lda     (int_ptr), y
+    sta     int_tmp+1
+    dey
+    lda     (int_ptr), y
+    sta     int_tmp
+
+    lda     call_tmp
+    sec
+    sbc     #8
+    bmi     @ldp_small
+    tax
+    ; Crossing a byte boundary: swap the two bytes before shifting.
+    lda     int_tmp+1
+    sta     call_dest
+    lda     int_tmp
+    sta     int_tmp+1
+    lda     call_dest
+    sta     int_tmp
+    cpx     #0
+    beq     @ldp_mask
+@ldp_shift:
+    ror     int_tmp+1
+    ror     int_tmp
+    dex
+    bne     @ldp_shift
+    jmp     @ldp_mask
+@ldp_small:
+    adc     #8                      ; carry is clear after the negative SBC
+    tax
+    beq     @ldp_mask
+    jmp     @ldp_shift
+@ldp_mask:
+    lda     call_count
+    jsr     get_field_mask
+    lda     int_tmp
+    and     int_ptr2
+    sta     int_tmp
+    lda     int_tmp+1
+    and     int_ptr2+1
+    sta     int_tmp+1
+    lda     int_tmp+1
+    pha
+    lda     int_tmp
+    pha
+    jmp     MAINLOOP
+
+;===============================================================================
+; STP - Store Into Packed Field
+; Stack: data word, right bit number, field width, byte pointer.
+;===============================================================================
+P_STP:
+    pla                             ; data low
+    sta     call_dest
+    pla                             ; data high
+    sta     call_dest+1
+    pla                             ; right bit number low
+    sta     call_tmp
+    pla                             ; right bit number high (ignored)
+    pla                             ; field width low
+    sta     call_count
+    pla                             ; field width high (ignored)
+    pla                             ; pointer low
+    sta     int_ptr
+    pla                             ; pointer high
+    sta     int_ptr+1
+
+    lda     call_count
+    jsr     get_field_mask
+    lda     call_dest
+    and     int_ptr2
+    sta     call_dest
+    lda     call_dest+1
+    and     int_ptr2+1
+    sta     call_dest+1
+
+    lda     call_tmp
+    sec
+    sbc     #8
+    bmi     @stp_small
+    tax
+    ; Crossing a byte boundary: swap data and mask bytes before shifting.
+    lda     call_dest+1
+    sta     int_tmp
+    lda     call_dest
+    sta     call_dest+1
+    lda     int_tmp
+    sta     call_dest
+    lda     int_ptr2+1
+    sta     int_tmp
+    lda     int_ptr2
+    sta     int_ptr2+1
+    lda     int_tmp
+    sta     int_ptr2
+    cpx     #0
+    beq     @stp_merge
+@stp_shift:
+    asl     call_dest
+    rol     call_dest+1
+    asl     int_ptr2
+    rol     int_ptr2+1
+    dex
+    bne     @stp_shift
+    jmp     @stp_merge
+@stp_small:
+    adc     #8
+    tax
+    beq     @stp_merge
+    jmp     @stp_shift
+@stp_merge:
+    ldy     #1
+    lda     (int_ptr), y
+    sta     int_tmp+1
+    dey
+    lda     (int_ptr), y
+    sta     int_tmp
+    lda     int_ptr2
+    eor     #$FF
+    and     int_tmp
+    ora     call_dest
+    sta     int_tmp
+    lda     int_ptr2+1
+    eor     #$FF
+    and     int_tmp+1
+    ora     call_dest+1
+    sta     int_tmp+1
+    ldy     #0
+    lda     int_tmp
+    sta     (int_ptr), y
+    iny
+    lda     int_tmp+1
+    sta     (int_ptr), y
+    jmp     MAINLOOP
+
+;===============================================================================
+; EFJ / NFJ - Equal / Not-Equal False Jump (structured byte array compare)
+; Stack: ptr1, ptr2. Operand: byte count (BIG). Jump if equal / not-equal.
+;===============================================================================
+P_EFJ:
+    jsr     get_big
+    jsr     cmp_bytes       ; sets Z on equal
+    bne     @efj_no
+    jmp     do_UJP
+@efj_no:
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:   jmp     MAINLOOP
+
+P_NFJ:
+    jsr     get_big
+    jsr     cmp_bytes
+    beq     @nfj_no
+    jmp     do_UJP
+@nfj_no:
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:   jmp     MAINLOOP
+
+;===============================================================================
+; XJP - Case Jump
+; Operand layout (after XJP opcode; IPC points here):
+;   (align IPC to word boundary)
+;   word W1 (min)
+;   word W2 (max)
+;   word W3 (else offset / self-relative table base for else?)
+;   W2-W1+1 words: self-relative case table entries
+; Index is on stack (word). Apple II reference behavior.
+;===============================================================================
+P_XJP:
+    ; pop index into int_tmp2
+    pla
+    sta     int_tmp2
+    pla
+    sta     int_tmp2+1
+    ; word-align IPC
+    lda     IPC
+    and     #$01
+    beq     :+
+    inc     IPC
+    bne     :+
+    inc     IPC+1
+:
+    ; read W1
+    ldy     #0
+    lda     (IPC), y
+    sta     call_tmp
+    iny
+    lda     (IPC), y
+    sta     call_tmp+1
+    ; check index < W1?
+    lda     int_tmp2+1
+    cmp     call_tmp+1
+    bcc     @xjp_else
+    bne     @xjp_chk2
+    lda     int_tmp2
+    cmp     call_tmp
+    bcc     @xjp_else
+@xjp_chk2:
+    ; read W2
+    ldy     #2
+    lda     (IPC), y
+    sta     call_dest
+    iny
+    lda     (IPC), y
+    sta     call_dest+1
+    ; check index > W2?
+    lda     call_dest+1
+    cmp     int_tmp2+1
+    bcc     @xjp_else
+    bne     @xjp_in
+    lda     call_dest
+    cmp     int_tmp2
+    bcc     @xjp_else
+@xjp_in:
+    ; offset = (index - W1) * 2
+    sec
+    lda     int_tmp2
+    sbc     call_tmp
+    sta     int_ptr
+    lda     int_tmp2+1
+    sbc     call_tmp+1
+    sta     int_ptr+1
+    asl     int_ptr
+    rol     int_ptr+1
+    ; table base = IPC + 6 (after W1,W2,W3)
+    clc
+    lda     IPC
+    adc     #6
+    sta     call_attr
+    lda     IPC+1
+    adc     #0
+    sta     call_attr+1
+    ; entry addr = table base + offset
+    clc
+    lda     call_attr
+    adc     int_ptr
+    sta     int_ptr
+    lda     call_attr+1
+    adc     int_ptr+1
+    sta     int_ptr+1
+    ; read self-relative entry
+    ldy     #0
+    lda     (int_ptr), y
+    sta     call_tmp
+    iny
+    lda     (int_ptr), y
+    sta     call_tmp+1
+    ; IPC = entry_addr - entry_value
+    sec
+    lda     int_ptr
+    sbc     call_tmp
+    sta     IPC
+    lda     int_ptr+1
+    sbc     call_tmp+1
+    sta     IPC+1
+    jmp     MAINLOOP
+@xjp_else:
+    ; read W3 (self-relative else target) at IPC+4
+    clc
+    lda     IPC
+    adc     #4
+    sta     int_ptr
+    lda     IPC+1
+    adc     #0
+    sta     int_ptr+1
+    ldy     #0
+    lda     (int_ptr), y
+    sta     call_tmp
+    iny
+    lda     (int_ptr), y
+    sta     call_tmp+1
+    sec
+    lda     int_ptr
+    sbc     call_tmp
+    sta     IPC
+    lda     int_ptr+1
+    sbc     call_tmp+1
+    sta     IPC+1
+    jmp     MAINLOOP
+
+;===============================================================================
+; ADJ - Adjust Set
+; Operand: UB = desired set size in words (BIG-encoded in Apple? ref says UB).
+; Stack: [set words ...] [size word]  (size = current word count)
+; Result: set adjusted to UB words, size word removed.
+;===============================================================================
+P_ADJ:
+    jsr     get_big                 ; desired size in words -> Y (low)
+    sty     call_count              ; desired words
+    ; pop current size
+    pla
+    sta     call_count+1            ; current words low
+    pla                             ; current words high (ignore)
+    lda     call_count+1
+    cmp     call_count
+    beq     @adj_done
+    bcc     @adj_grow
+    ; shrink: drop (current - desired) words from top (highest addresses)
+@adj_shrink:
+    sec
+    lda     call_count+1
+    sbc     call_count
+    tax
+@adj_shrink_loop:
+    beq     @adj_done
+    pla
+    pla
+    dex
+    bne     @adj_shrink_loop
+    jmp     @adj_done
+@adj_grow:
+    ; grow: push (desired - current) zero words on top
+    sec
+    lda     call_count
+    sbc     call_count+1
+    tax
+@adj_grow_loop:
+    beq     @adj_done
+    lda     #0
+    pha
+    pha
+    dex
+    bne     @adj_grow_loop
+@adj_done:
+    jmp     MAINLOOP
+
+;===============================================================================
+; cmp_bytes - compare Y:X (BIG) bytes at [TOS ptr2] vs [TOS-1 ptr1].
+; Pops both pointers. Sets Z flag on equality.
+;===============================================================================
+cmp_bytes:
+    sty     call_count
+    stx     call_count+1
+    ; pop ptr2
+    pla
+    sta     int_ptr2
+    pla
+    sta     int_ptr2+1
+    ; pop ptr1
+    pla
+    sta     int_ptr
+    pla
+    sta     int_ptr+1
+    ldy     #0
+@cmpb_loop:
+    lda     call_count
+    ora     call_count+1
+    beq     @cmpb_eq
+    lda     (int_ptr), y
+    cmp     (int_ptr2), y
+    bne     @cmpb_ne
+    iny
+    bne     @cmpb_dec
+    inc     int_ptr+1
+    inc     int_ptr2+1
+@cmpb_dec:
+    lda     call_count
+    bne     :+
+    dec     call_count+1
+:   dec     call_count
+    jmp     @cmpb_loop
+@cmpb_eq:
+    lda     #0                  ; Z set
+    rts
+@cmpb_ne:
+    lda     #1                  ; Z clear
+    rts
 
 P_LAND:
     pla
@@ -2462,6 +3091,17 @@ mul16:
     sta     int_ptr
     pla
     sta     int_ptr+1
+    jsr     mul16_regs
+    lda     int_tmp2+1
+    pha
+    lda     int_tmp2
+    pha
+    rts
+
+; mul16_regs - same 16x16 multiply with register inputs/outputs:
+;   in:  int_tmp/int_tmp+1, int_ptr/int_ptr+1
+;   out: int_tmp2/int_tmp2+1
+mul16_regs:
     lda     #0
     sta     int_tmp2
     sta     int_tmp2+1
@@ -2482,10 +3122,6 @@ mul16:
 @mul_next:
     dex
     bne     @mul_loop
-    lda     int_tmp2+1
-    pha
-    lda     int_tmp2
-    pha
     rts
 
 ;===============================================================================
