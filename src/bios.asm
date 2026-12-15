@@ -31,6 +31,12 @@ OFS_CSTAT  = $0BCA
 OFS_DSTAT  = $0C68
 OFS_HANDLERS = $0D00
 
+; Scratch buffers for set operations (32 words each).  This is the disk
+; workspace area; set operations never overlap disk I/O.
+SET_A = $0400
+SET_B = $0440
+SET_MAX_WORDS = 32
+
 ;===============================================================================
 ; Zero page variables
 ;===============================================================================
@@ -55,6 +61,22 @@ call_tmp:   .res 2
 call_proc:  .res 1
 call_segno: .res 1
 call_count: .res 2
+
+; Set-operation workspace
+set_dst:    .res 2
+set_size:   .res 1
+set_size_a: .res 1
+set_size_b: .res 1
+set_n:      .res 1
+set_mode:   .res 1
+set_low:    .res 2
+set_high:   .res 2
+set_start:  .res 1
+set_end:    .res 1
+set_w:      .res 1
+set_wi:     .res 1
+set_bit:    .res 1
+set_mask2:  .res 2
 
 ;===============================================================================
 ; BIOS segment ($C000-$CFFF)
@@ -1009,6 +1031,8 @@ P_MPI:
 ;===============================================================================
 P_DVI:
     jsr     div16
+    pla                             ; discard remainder low
+    pla                             ; discard remainder high
     jmp     MAINLOOP
 
 ;===============================================================================
@@ -1016,8 +1040,15 @@ P_DVI:
 ;===============================================================================
 P_MODI:
     jsr     div16
+    pla
+    sta     int_tmp                 ; remainder low
+    pla
+    sta     int_tmp+1               ; remainder high
+    pla                             ; discard quotient low
+    pla                             ; discard quotient high
+    lda     int_tmp+1
     pha
-    tya
+    lda     int_tmp
     pha
     jmp     MAINLOOP
 
@@ -1948,9 +1979,9 @@ P_EQUI:
     pha
     jmp     MAINLOOP
 @true:
-    lda     #1
-    pha
     lda     #0
+    pha
+    lda     #1
     pha
     jmp     MAINLOOP
 
@@ -1962,9 +1993,9 @@ P_NEQI:
     pha
     jmp     MAINLOOP
 @true:
-    lda     #1
-    pha
     lda     #0
+    pha
+    lda     #1
     pha
     jmp     MAINLOOP
 
@@ -1976,9 +2007,9 @@ P_LESI:
     pha
     jmp     MAINLOOP
 @true:
-    lda     #1
-    pha
     lda     #0
+    pha
+    lda     #1
     pha
     jmp     MAINLOOP
 
@@ -1991,39 +2022,39 @@ P_LEQI:
     pha
     jmp     MAINLOOP
 @true:
-    lda     #1
-    pha
     lda     #0
+    pha
+    lda     #1
     pha
     jmp     MAINLOOP
 
 P_GTRI:
     jsr     cmp16_signed
-    bpl     @true
     beq     @false
-@true:
-    lda     #1
-    pha
-    lda     #0
-    pha
-    jmp     MAINLOOP
+    bpl     @true
 @false:
     lda     #0
     pha
     pha
     jmp     MAINLOOP
+@true:
+    lda     #0
+    pha
+    lda     #1
+    pha
+    jmp     MAINLOOP
 
 P_GEQI:
     jsr     cmp16_signed
-    bpl     @true
+    bmi     @false
     lda     #0
     pha
-    pha
-    jmp     MAINLOOP
-@true:
     lda     #1
     pha
+    jmp     MAINLOOP
+@false:
     lda     #0
+    pha
     pha
     jmp     MAINLOOP
 
@@ -2063,23 +2094,588 @@ P_ABI:
 
 P_ABR:
 P_ADR:
-P_DIF:
 P_DVR:
-P_CHK:
 P_FLO:
 P_FLT:
-P_INN:
-P_INT:
 P_MPR:
 P_NGR:
-P_SRS:
 P_SBR:
-P_SGS:
-P_SQI:
 P_SQR:
-P_UNI:
 P_LPA:
     jmp     MAINLOOP
+
+;===============================================================================
+; Set-operation helpers
+;
+; A p-System set is a length word (number of 16-bit words) followed by that
+; many data words on the evaluation stack.  Bit 0 of word 0 is set element 0,
+; bit 15 of word 31 is set element 511.  Operands are copied to scratch
+; buffers, combined, then pushed back in the order word 0 is on top.
+;===============================================================================
+set_zero_a:
+    ldy     #SET_MAX_WORDS*2-1
+    lda     #0
+@za_loop:
+    sta     SET_A,y
+    dey
+    bpl     @za_loop
+    rts
+
+set_zero_b:
+    ldy     #SET_MAX_WORDS*2-1
+    lda     #0
+@zb_loop:
+    sta     SET_B,y
+    dey
+    bpl     @zb_loop
+    rts
+
+; int_ptr -> destination buffer.  Pop a length word followed by its data.
+; Called via JSR; pops our return address first, then reads set operands.
+set_pop_set:
+    pla
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    pla
+    sta     set_size
+    pla                             ; length high byte
+    bne     @sps_bad
+    lda     set_size
+    cmp     #SET_MAX_WORDS+1
+    bcs     @sps_bad
+    ldx     set_size
+    beq     @sps_done
+    ldy     #0
+@sps_loop:
+    pla
+    sta     (int_ptr),y
+    iny
+    pla
+    sta     (int_ptr),y
+    iny
+    dex
+    bne     @sps_loop
+@sps_done:
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+@sps_bad:
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    lda     #ERR_RANGE
+    jmp     exec_error
+
+; int_ptr -> result buffer.  Push data words (word 0 last) then length word.
+; Called via JSR; pops our return address first because we push onto the
+; 6502/p-machine stack.
+set_push_result:
+    pla
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    ldx     set_size
+@spr_next:
+    cpx     #0
+    beq     @spr_length
+    dex
+    txa
+    asl     a
+    tay
+    iny
+    lda     (int_ptr),y             ; high byte
+    pha
+    dey
+    lda     (int_ptr),y             ; low byte
+    pha
+    jmp     @spr_next
+@spr_length:
+    lda     #0
+    pha
+    lda     set_size
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+; Pop a word into set_low/set_high (low byte first on the stack).
+; Called via JSR; pops our return address first.
+set_pop_word:
+    pla
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    pla
+    sta     set_low
+    pla
+    sta     set_low+1
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+; P_INT - set intersection.  Result has max(sizeA,sizeB) words; words above
+; the common prefix are zero.
+P_INT:
+    jsr     set_zero_a
+    jsr     set_zero_b
+    lda     #<SET_B
+    sta     int_ptr
+    lda     #>SET_B
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_b
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_a
+    lda     set_size_a
+    cmp     set_size_b
+    bcs     @int_a_ge
+    lda     set_size_b
+    sta     set_size
+    lda     set_size_a
+    jmp     @int_min
+@int_a_ge:
+    lda     set_size_a
+    sta     set_size
+    lda     set_size_b
+@int_min:
+    sta     set_n
+    ldx     #0
+@int_loop:
+    cpx     set_n
+    bcs     @int_push
+    txa
+    asl     a
+    tay
+    lda     SET_A,y
+    and     SET_B,y
+    sta     SET_A,y
+    iny
+    lda     SET_A,y
+    and     SET_B,y
+    sta     SET_A,y
+    inx
+    jmp     @int_loop
+@int_push:
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_push_result
+    jmp     MAINLOOP
+
+; P_DIF - set difference: A AND NOT B.  High words of A are left untouched.
+P_DIF:
+    jsr     set_zero_a
+    jsr     set_zero_b
+    lda     #<SET_B
+    sta     int_ptr
+    lda     #>SET_B
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_b
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_a
+    lda     set_size_a
+    sta     set_size
+    cmp     set_size_b
+    bcs     @dif_min
+    lda     set_size_a
+@dif_min:
+    sta     set_n
+    ldx     #0
+@dif_loop:
+    cpx     set_n
+    bcs     @dif_push
+    txa
+    asl     a
+    tay
+    lda     SET_B,y
+    eor     #$FF
+    and     SET_A,y
+    sta     SET_A,y
+    iny
+    lda     SET_B,y
+    eor     #$FF
+    and     SET_A,y
+    sta     SET_A,y
+    inx
+    jmp     @dif_loop
+@dif_push:
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_push_result
+    jmp     MAINLOOP
+
+; P_UNI - set union.  Result has max(sizeA,sizeB) words.
+P_UNI:
+    jsr     set_zero_a
+    jsr     set_zero_b
+    lda     #<SET_B
+    sta     int_ptr
+    lda     #>SET_B
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_b
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_pop_set
+    lda     set_size
+    sta     set_size_a
+    lda     set_size_a
+    cmp     set_size_b
+    bcs     @uni_a_ge
+    lda     set_size_b
+    sta     set_size
+    lda     set_size_a
+    sta     set_n
+    jmp     @uni_or
+@uni_a_ge:
+    lda     set_size_a
+    sta     set_size
+    lda     set_size_b
+    sta     set_n
+@uni_or:
+    ldx     #0
+@uni_loop:
+    cpx     set_n
+    bcs     @uni_tail
+    txa
+    asl     a
+    tay
+    lda     SET_A,y
+    ora     SET_B,y
+    sta     SET_A,y
+    iny
+    lda     SET_A,y
+    ora     SET_B,y
+    sta     SET_A,y
+    inx
+    jmp     @uni_loop
+@uni_tail:
+    lda     set_size
+    cmp     set_size_a
+    beq     @uni_push
+    ldx     set_size_a
+@uni_copy:
+    cpx     set_size
+    bcs     @uni_push
+    txa
+    asl     a
+    tay
+    lda     SET_B,y
+    sta     SET_A,y
+    iny
+    lda     SET_B,y
+    sta     SET_A,y
+    inx
+    jmp     @uni_copy
+@uni_push:
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_push_result
+    jmp     MAINLOOP
+
+; P_INN - set membership.  The set is below the integer operand.
+P_INN:
+    jsr     set_zero_a
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_pop_set
+    jsr     set_pop_word
+    lda     set_low+1
+    cmp     #2
+    bcs     @inn_false              ; >= 512
+    ; word index = value / 16 = high*16 + low/16
+    lda     set_low
+    lsr     a
+    lsr     a
+    lsr     a
+    lsr     a
+    sta     set_w
+    lda     set_low+1
+    asl     a
+    asl     a
+    asl     a
+    asl     a
+    ora     set_w
+    cmp     set_size
+    bcs     @inn_false
+    asl     a
+    sta     set_w                   ; byte offset of the word
+    lda     set_low
+    and     #$0F
+    cmp     #8
+    bcc     @inn_low_byte
+    sbc     #8                      ; carry is set (value >= 8)
+    tay
+    ldx     set_w
+    inx
+    lda     SET_A,x
+    and     set_bitval,y
+    bne     @inn_true
+    jmp     @inn_false
+@inn_low_byte:
+    tay
+    ldx     set_w
+    lda     SET_A,x
+    and     set_bitval,y
+    beq     @inn_false
+@inn_true:
+    lda     #0
+    pha
+    lda     #1
+    pha
+    jmp     MAINLOOP
+@inn_false:
+    lda     #0
+    pha
+    pha
+    jmp     MAINLOOP
+
+; P_SGS - singleton set: build [value..value].
+P_SGS:
+    jsr     set_pop_word
+    lda     set_low
+    sta     set_high
+    lda     set_low+1
+    sta     set_high+1
+    jmp     set_build_subrange
+
+; P_SRS - subrange set [low..high].  Stack: [low] [high] -> [set].
+P_SRS:
+    jsr     set_pop_word             ; high bound
+    lda     set_low
+    sta     set_high
+    lda     set_low+1
+    sta     set_high+1
+    jsr     set_pop_word             ; low bound
+    ; fall through
+
+; Build the set [set_low..set_high] into SET_A and push it.
+set_build_subrange:
+    lda     set_low+1
+    bpl     @sbr_low_ok
+    jmp     @sbr_range_error
+@sbr_low_ok:
+    and     #$FE
+    beq     @sbr_low_in_range
+    jmp     @sbr_range_error
+@sbr_low_in_range:
+    lda     set_high+1
+    bpl     @sbr_high_ok
+    jmp     @sbr_range_error
+@sbr_high_ok:
+    and     #$FE
+    beq     @sbr_high_in_range
+    jmp     @sbr_range_error
+@sbr_high_in_range:
+    ; if high < low, return empty set
+    lda     set_high+1
+    cmp     set_low+1
+    bcc     @sbr_empty
+    bne     @sbr_not_empty
+    lda     set_high
+    cmp     set_low
+    bcs     @sbr_not_empty
+@sbr_empty:
+    lda     #0
+    sta     set_size
+    jmp     @sbr_push
+@sbr_not_empty:
+    jsr     set_zero_a
+    lda     set_low
+    lsr     a
+    lsr     a
+    lsr     a
+    lsr     a
+    sta     set_wi                  ; first word index
+    lda     set_high
+    lsr     a
+    lsr     a
+    lsr     a
+    lsr     a
+    sta     set_w                   ; last word index
+    clc
+    adc     #1
+    sta     set_size
+    lda     set_low
+    and     #$0F
+    asl     a
+    tay
+    lda     set_mask_from,y
+    sta     set_mask2
+    lda     set_mask_from+1,y
+    sta     set_mask2+1
+    lda     set_high
+    and     #$0F
+    asl     a
+    tay                             ; Y = table index for high mask
+    lda     set_w
+    cmp     set_wi
+    bne     @sbr_multi
+    ; Single word: keep bits from low through high.
+    lda     set_mask2
+    and     set_mask_to,y
+    sta     set_mask2
+    lda     set_mask2+1
+    and     set_mask_to+1,y
+    sta     set_mask2+1
+    lda     set_wi
+    asl     a
+    tay
+    lda     set_mask2
+    sta     SET_A,y
+    iny
+    lda     set_mask2+1
+    sta     SET_A,y
+    jmp     @sbr_push
+@sbr_multi:
+    ; First word keeps bits from low upward.
+    lda     set_wi
+    asl     a
+    tay
+    lda     set_mask2
+    sta     SET_A,y
+    iny
+    lda     set_mask2+1
+    sta     SET_A,y
+    ; Any intervening words are all ones.
+    ldx     set_wi
+    inx
+@sbr_mid_loop:
+    cpx     set_w
+    bcs     @sbr_last
+    txa
+    asl     a
+    tay
+    lda     #$FF
+    sta     SET_A,y
+    iny
+    sta     SET_A,y
+    inx
+    jmp     @sbr_mid_loop
+@sbr_last:
+    ; Last word keeps bits up through high.
+    ldx     set_w
+    txa
+    asl     a
+    tay
+    lda     set_mask_to,y
+    sta     SET_A,y
+    iny
+    lda     set_mask_to+1,y
+    sta     SET_A,y
+@sbr_push:
+    lda     #<SET_A
+    sta     int_ptr
+    lda     #>SET_A
+    sta     int_ptr+1
+    jsr     set_push_result
+    jmp     MAINLOOP
+@sbr_range_error:
+    lda     #ERR_RANGE
+    jmp     exec_error
+
+; SQI - square integer: duplicate TOS and multiply.
+P_SQI:
+    tsx
+    lda     $0102,x
+    pha
+    lda     $0101,x
+    pha
+    jmp     P_MPI
+
+; CHK - ensure lower <= value <= upper, leaving value on the stack.
+P_CHK:
+    jsr     set_pop_word             ; upper bound
+    lda     set_low
+    sta     set_high
+    lda     set_low+1
+    sta     set_high+1
+    jsr     set_pop_word             ; lower bound
+    tsx
+    lda     $0101,x
+    sta     set_w                    ; value low
+    lda     $0102,x
+    sta     set_w+1                  ; value high
+    ; cmp16_signed sets N when A < B and Z when equal; compare value - lower
+    lda     set_w+1
+    pha
+    lda     set_w
+    pha
+    lda     set_low+1
+    pha
+    lda     set_low
+    pha
+    jsr     cmp16_signed
+    bpl     @chk_upper
+    jmp     @chk_error
+@chk_upper:
+    ; and value - upper
+    lda     set_w+1
+    pha
+    lda     set_w
+    pha
+    lda     set_high+1
+    pha
+    lda     set_high
+    pha
+    jsr     cmp16_signed
+    bmi     @chk_done               ; value < upper
+    beq     @chk_done               ; value = upper
+    jmp     @chk_error
+@chk_done:
+    jmp     MAINLOOP
+@chk_error:
+    lda     #ERR_RANGE
+    jmp     exec_error
+
+; Bit masks for set membership and subrange construction.
+set_bitval:
+    .byte   1,2,4,8,16,32,64,128
+
+; Mask for bits 0..n (low byte, high byte pairs).
+set_mask_to:
+    .byte   $01,$00, $03,$00, $07,$00, $0F,$00
+    .byte   $1F,$00, $3F,$00, $7F,$00, $FF,$00
+    .byte   $FF,$01, $FF,$03, $FF,$07, $FF,$0F
+    .byte   $FF,$1F, $FF,$3F, $FF,$7F, $FF,$FF
+
+; Mask for bits n..15 (low byte, high byte pairs).
+set_mask_from:
+    .byte   $FF,$FF, $FE,$FF, $FC,$FF, $F8,$FF
+    .byte   $F0,$FF, $E0,$FF, $C0,$FF, $80,$FF
+    .byte   $00,$FF, $00,$FE, $00,$FC, $00,$F8
+    .byte   $00,$F0, $00,$E0, $00,$C0, $00,$80
 
 ;===============================================================================
 ; set_exec_error - record an execution error code in XEQERR
@@ -3046,43 +3642,95 @@ P_IXA:
 
 ;===============================================================================
 ; cmp16 - 16-bit unsigned comparison
+;
+; These helpers are called with JSR but pop their p-machine operands with
+; PLA, so save/restore the return address around the operand pops.
 ;===============================================================================
 cmp16:
     pla
-    sta     int_tmp
+    sta     call_dest
     pla
-    sta     int_tmp+1
+    sta     call_dest+1
     pla
-    sec
-    sbc     int_tmp
-    sta     int_ptr
+    sta     int_tmp                 ; B low
     pla
-    sbc     int_tmp+1
-    ora     int_ptr
+    sta     int_tmp+1               ; B high
+    pla
+    sta     int_ptr                 ; A low
+    pla
+    sta     int_ptr+1               ; A high
+    lda     int_ptr+1
+    cmp     int_tmp+1
+    bne     @cmp_done
+    lda     int_ptr
+    cmp     int_tmp
+@cmp_done:
+    php                             ; preserve the comparison flags
+    pla
+    sta     call_tmp
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    lda     call_tmp
+    pha
+    plp
     rts
 
 ;===============================================================================
-; cmp16_signed - 16-bit signed comparison
+; cmp16_signed - 16-bit signed comparison.  Leaves Z set on equality and N set
+; when A < tos-1 is less than B (the top word), matching the integer compares.
 ;===============================================================================
 cmp16_signed:
     pla
-    sta     int_tmp
+    sta     call_dest
     pla
-    sta     int_tmp+1
+    sta     call_dest+1
     pla
-    sec
-    sbc     int_tmp
-    tay
+    sta     int_tmp                 ; B low
     pla
-    sbc     int_tmp+1
-    bvc     :+
-    eor     #$80
-:   rts
+    sta     int_tmp+1               ; B high
+    pla
+    sta     int_ptr                 ; A low
+    pla
+    sta     int_ptr+1               ; A high
+    lda     int_ptr+1
+    eor     int_tmp+1
+    bmi     @cmp_sign_diff
+    lda     int_ptr+1
+    cmp     int_tmp+1
+    bne     @cmp_done_sign
+    lda     int_ptr
+    cmp     int_tmp
+    jmp     @cmp_done_sign
+@cmp_sign_diff:
+    lda     int_ptr+1
+    bmi     @cmp_a_negative         ; A negative, B positive -> A < B
+    lda     #$01                    ; A positive, B negative -> A > B
+    jmp     @cmp_done_sign
+@cmp_a_negative:
+    lda     #$80                    ; N=1, Z=0
+@cmp_done_sign:
+    php
+    pla
+    sta     call_tmp
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    lda     call_tmp
+    pha
+    plp
+    rts
 
 ;===============================================================================
 ; mul16 - 16x16 multiply
 ;===============================================================================
 mul16:
+    pla
+    sta     call_dest
+    pla
+    sta     call_dest+1
     pla
     sta     int_tmp
     pla
@@ -3095,6 +3743,10 @@ mul16:
     lda     int_tmp2+1
     pha
     lda     int_tmp2
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
     pha
     rts
 
@@ -3125,9 +3777,14 @@ mul16_regs:
     rts
 
 ;===============================================================================
-; div16 - 16x16 divide
+; div16 - 16x16 divide.  Leaves quotient, then remainder, on the p-stack
+; (low byte of each word on top).
 ;===============================================================================
 div16:
+    pla
+    sta     call_dest
+    pla
+    sta     call_dest+1
     pla
     sta     int_tmp
     pla
@@ -3138,13 +3795,15 @@ div16:
     sta     int_ptr+1
     lda     int_tmp
     ora     int_tmp+1
-    bne     :+
+    bne     @div_nonzero
     lda     #0
-    tay
-    pha
-    pha
-    rts
-:   lda     #0
+    sta     int_ptr
+    sta     int_ptr+1
+    sta     int_tmp2
+    sta     int_tmp2+1
+    jmp     @div_push
+@div_nonzero:
+    lda     #0
     sta     int_tmp2
     sta     int_tmp2+1
     ldx     #16
@@ -3166,12 +3825,19 @@ div16:
 @div_next:
     dex
     bne     @div_loop
+@div_push:
     lda     int_ptr+1
     pha
     lda     int_ptr
     pha
+    lda     int_tmp2+1
+    pha
     lda     int_tmp2
-    ldy     int_tmp2+1
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
     rts
 
 ;===============================================================================
