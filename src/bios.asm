@@ -78,6 +78,10 @@ set_wi:     .res 1
 set_bit:    .res 1
 set_mask2:  .res 2
 
+; Floating-point scratch (packed 4-byte UCSD reals)
+fp_res:     .res 4          ; sign, mantissa high/mid/low
+fp_saved:   .res 4          ; saved TOS real for FLO
+
 ;===============================================================================
 ; BIOS segment ($C000-$CFFF)
 ;===============================================================================
@@ -2092,13 +2096,166 @@ P_ABI:
     pha
     jmp     MAINLOOP
 
+;===============================================================================
+; Real number helpers
+;
+; A UCSD REAL occupies four stack bytes (pushed sign/exponent, mantissa high,
+; mid, low).  fp_res/fp_saved store the unpacked byte order:
+;   [0] sign + exponent high bits
+;   [1] exponent low bit + mantissa high 7 bits
+;   [2] mantissa middle
+;   [3] mantissa low
+;===============================================================================
+float_int:
+    pla                             ; save JSR return address
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    pla                             ; integer low byte
+    sta     int_tmp
+    pla                             ; integer high byte
+    sta     int_tmp+1
+    lda     #0
+    sta     fp_res
+    sta     fp_res+1
+    sta     fp_res+2
+    sta     fp_res+3
+    lda     int_tmp
+    ora     int_tmp+1
+    beq     @fi_return
+    ldx     #142                    ; initial exponent (per Apple p-machine)
+    lda     int_tmp+1
+    bpl     @fi_shift
+    lda     #$80                    ; negative
+    sta     fp_res
+    lda     #0                      ; two's complement
+    sec
+    sbc     int_tmp
+    sta     int_tmp
+    lda     #0
+    sbc     int_tmp+1
+    sta     int_tmp+1
+@fi_shift:
+    dex
+    asl     int_tmp
+    rol     int_tmp+1
+    bpl     @fi_shift
+    txa
+    lsr     a                       ; exponent high 7 bits
+    ora     fp_res                  ; sign bit
+    sta     fp_res
+    lda     int_tmp+1
+    and     #$7F                    ; mantissa high 7 bits
+    sta     fp_res+1
+    txa
+    and     #1
+    beq     @fi_mid
+    lda     fp_res+1
+    ora     #$80                    ; exponent low bit
+    sta     fp_res+1
+@fi_mid:
+    lda     int_tmp
+    sta     fp_res+2                ; mantissa middle
+@fi_return:
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+push_fp_res:
+    pla                             ; preserve JSR return around pushed bytes
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    lda     fp_res
+    pha
+    lda     fp_res+1
+    pha
+    lda     fp_res+2
+    pha
+    lda     fp_res+3
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+push_fp_saved:
+    pla                             ; preserve JSR return around pushed bytes
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    lda     fp_saved
+    pha
+    lda     fp_saved+1
+    pha
+    lda     fp_saved+2
+    pha
+    lda     fp_saved+3
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+;-------------------------------------------------------------------------------
+; ABR - clear the sign bit of the real on TOS
+;-------------------------------------------------------------------------------
 P_ABR:
+    tsx
+    lda     $0104,x
+    asl     a
+    lsr     a
+    sta     $0104,x
+    jmp     MAINLOOP
+
+;-------------------------------------------------------------------------------
+; NGR - negate the real on TOS (no change for zero)
+;-------------------------------------------------------------------------------
+P_NGR:
+    tsx
+    lda     $0101,x                 ; test mantissa low/middle/high bits
+    ora     $0102,x
+    sta     call_tmp
+    lda     $0103,x                 ; includes exponent low bit
+    ora     call_tmp
+    beq     @ngr_zero
+    lda     $0104,x
+    eor     #$80
+    sta     $0104,x
+@ngr_zero:
+    jmp     MAINLOOP
+
+;-------------------------------------------------------------------------------
+; FLT - float the integer on TOS
+; FLO - float the integer below the real on TOS, leaving both as reals
+;-------------------------------------------------------------------------------
+P_FLT:
+    jsr     float_int
+    jsr     push_fp_res
+    jmp     MAINLOOP
+
+P_FLO:
+    pla                             ; pop the real on TOS into fp_saved
+    sta     fp_saved+3
+    pla
+    sta     fp_saved+2
+    pla
+    sta     fp_saved+1
+    pla
+    sta     fp_saved
+    jsr     float_int               ; float the integer now on TOS
+    jsr     push_fp_res
+    jsr     push_fp_saved
+    jmp     MAINLOOP
+
+; Still stubbed pending full FP work areas/arithmetic.
 P_ADR:
 P_DVR:
-P_FLO:
-P_FLT:
 P_MPR:
-P_NGR:
 P_SBR:
 P_SQR:
 P_LPA:
