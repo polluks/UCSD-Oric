@@ -82,6 +82,19 @@ set_mask2:  .res 2
 fp_res:     .res 4          ; sign, mantissa high/mid/low
 fp_saved:   .res 4          ; saved TOS real for FLO
 
+; Keep indirect pointers in zero page; all other FP/string buffers live in
+; BIOSDATA so they cannot overwrite the p-machine registers at $50-$63.
+fp_ptr:     .res 2
+fp_tmp:     .res 2
+fp_raw:     .res 4
+
+; String/packed-array constant helper state
+str_mode:   .res 1          ; 0 = packed array, 1 = string (include length byte)
+str_found:  .res 2
+str_code:   .res 2
+str_len:    .res 1
+str_link:   .res 2
+
 ;===============================================================================
 ; BIOS segment ($C000-$CFFF)
 ;===============================================================================
@@ -709,6 +722,14 @@ kbd_count:  .res 1
 kbd_shift:  .res 1
 kbd_col:    .res 1
 kbd_row:    .res 1
+
+; Internal FP work areas: sign, exponent, mantissa (3 bytes, high->low), guard.
+; These are zero-initialized BSS in the interpreter RAM area; every operation
+; writes all six bytes before reading them.
+.segment "BSS"
+fp_a:       .res 6
+fp_b:       .res 6
+fp_c:       .res 6
 
 ;===============================================================================
 ; p-code Interpreter at $D000
@@ -2201,6 +2222,486 @@ push_fp_saved:
     pha
     rts
 
+;===============================================================================
+; Internal FP work areas
+;   [0] sign ($00/$80), [1] biased exponent, [2..5] mantissa (high->low)
+; String-packing rules follow the Apple p-machine POPFL/PUSHFL routines.
+;===============================================================================
+real_pop_a:
+    lda     #<fp_a
+    sta     fp_ptr
+    lda     #>fp_a
+    sta     fp_ptr+1
+    jmp     real_pop
+
+real_pop_b:
+    lda     #<fp_b
+    sta     fp_ptr
+    lda     #>fp_b
+    sta     fp_ptr+1
+    jmp     real_pop
+
+real_pop:
+    pla                             ; preserve JSR return address
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    pla                             ; mantissa low
+    sta     fp_raw+3
+    pla                             ; mantissa middle
+    sta     fp_raw+2
+    pla                             ; exponent low bit + mantissa high
+    sta     fp_raw+1
+    pla                             ; sign + exponent high bits
+    sta     fp_raw
+    ldy     #0
+    lda     fp_raw
+    and     #$80
+    sta     (fp_ptr),y
+    iny
+    lda     fp_raw
+    and     #$7F
+    asl     a
+    ldx     fp_raw+1
+    bpl     :+
+    ora     #1
+:   sta     (fp_ptr),y
+    iny
+    lda     fp_raw+1
+    and     #$7F
+    ora     #$80
+    sta     (fp_ptr),y
+    iny
+    lda     fp_raw+2
+    sta     (fp_ptr),y
+    iny
+    lda     fp_raw+3
+    sta     (fp_ptr),y
+    iny
+    lda     #0                      ; guard byte
+    sta     (fp_ptr),y
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+push_fp_c:
+    lda     #<fp_c
+    sta     fp_ptr
+    lda     #>fp_c
+    sta     fp_ptr+1
+    jmp     real_push
+
+real_push:
+    pla                             ; preserve JSR return address
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    ldy     #1
+    lda     (fp_ptr),y
+    lsr     a
+    sta     fp_raw                  ; sign + exponent high bits
+    ldy     #0
+    lda     (fp_ptr),y
+    ora     fp_raw
+    sta     fp_raw
+    ldy     #1
+    lda     (fp_ptr),y
+    and     #1
+    beq     @rp_even
+    lda     #$80
+    sta     fp_raw+1
+    jmp     @rp_mant
+@rp_even:
+    lda     #0
+    sta     fp_raw+1
+@rp_mant:
+    ldy     #2
+    lda     (fp_ptr),y
+    and     #$7F
+    ora     fp_raw+1
+    sta     fp_raw+1
+    ldy     #3
+    lda     (fp_ptr),y
+    sta     fp_raw+2
+    ldy     #4
+    lda     (fp_ptr),y
+    sta     fp_raw+3
+    lda     fp_raw
+    pha
+    lda     fp_raw+1
+    pha
+    lda     fp_raw+2
+    pha
+    lda     fp_raw+3
+    pha
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
+
+fp_zero_c:
+    lda     #0
+    sta     fp_c
+    sta     fp_c+1
+    sta     fp_c+2
+    sta     fp_c+3
+    sta     fp_c+4
+    sta     fp_c+5
+    rts
+
+fp_copy_a_c:
+    ldx     #5
+@copy_a:
+    lda     fp_a,x
+    sta     fp_c,x
+    dex
+    bpl     @copy_a
+    rts
+
+fp_copy_b_c:
+    ldx     #5
+@copy_b:
+    lda     fp_b,x
+    sta     fp_c,x
+    dex
+    bpl     @copy_b
+    rts
+
+fp_swap_ab:
+    ldx     #5
+@swap:
+    lda     fp_a,x
+    pha
+    lda     fp_b,x
+    sta     fp_a,x
+    pla
+    sta     fp_b,x
+    dex
+    bpl     @swap
+    rts
+
+fp_shift_right_a:
+    lda     fp_a+2
+    lsr     a
+    sta     fp_a+2
+    lda     fp_a+3
+    ror     a
+    sta     fp_a+3
+    lda     fp_a+4
+    ror     a
+    sta     fp_a+4
+    lda     fp_a+5
+    ror     a
+    sta     fp_a+5
+    bcc     @sra_done
+    lda     fp_a+5
+    ora     #1
+    sta     fp_a+5
+@sra_done:
+    rts
+
+fp_shift_right_b:
+    lda     fp_b+2
+    lsr     a
+    sta     fp_b+2
+    lda     fp_b+3
+    ror     a
+    sta     fp_b+3
+    lda     fp_b+4
+    ror     a
+    sta     fp_b+4
+    lda     fp_b+5
+    ror     a
+    sta     fp_b+5
+    bcc     @srb_done
+    lda     fp_b+5
+    ora     #1
+    sta     fp_b+5
+@srb_done:
+    rts
+
+fp_shift_right_c:
+    lda     fp_c+2
+    lsr     a
+    sta     fp_c+2
+    lda     fp_c+3
+    ror     a
+    sta     fp_c+3
+    lda     fp_c+4
+    ror     a
+    sta     fp_c+4
+    lda     fp_c+5
+    ror     a
+    sta     fp_c+5
+    bcc     @src_done
+    lda     fp_c+5
+    ora     #1
+    sta     fp_c+5
+@src_done:
+    rts
+
+fp_shift_left_c:
+    lda     fp_c+5
+    asl     a
+    sta     fp_c+5
+    lda     fp_c+4
+    rol     a
+    sta     fp_c+4
+    lda     fp_c+3
+    rol     a
+    sta     fp_c+3
+    lda     fp_c+2
+    rol     a
+    sta     fp_c+2
+    rts
+
+fp_bump_c:
+    bcc     @bump_done
+    lda     fp_c+2
+    ror     a                       ; carry from add/round becomes the new MSB
+    sta     fp_c+2
+    lda     fp_c+3
+    ror     a
+    sta     fp_c+3
+    lda     fp_c+4
+    ror     a
+    sta     fp_c+4
+    lda     fp_c+5
+    ror     a
+    sta     fp_c+5
+    bcc     @bump_sticky_done
+    lda     fp_c+5
+    ora     #1                      ; preserve a shifted-out guard bit
+    sta     fp_c+5
+@bump_sticky_done:
+    inc     fp_c+1
+@bump_done:
+    rts
+
+fp_round_c:
+    clc
+    lda     fp_c+5
+    rol     a                       ; guard MSB is the round bit
+    sta     fp_c+5
+    bcc     @round_done
+    inc     fp_c+4
+    bne     @round_mant_done
+    inc     fp_c+3
+    bne     @round_mant_done
+    inc     fp_c+2
+@round_mant_done:
+    lda     fp_c+5
+    bne     @round_check_carry
+    lsr     fp_c+4
+    asl     fp_c+4                  ; tie-to-even: clear the low mantissa bit
+@round_check_carry:
+    lda     fp_c+2
+    clc
+    bne     @round_done
+    sec                             ; mantissa overflow needs a final BUMP EX
+@round_done:
+    rts
+
+; FPMUL/DVR finish: BUMPEX, ROUND, BUMPEX (no left normalization).
+fp_finish_c:
+    jsr     fp_bump_c
+    jsr     fp_round_c
+    jmp     fp_bump_c
+
+fp_normalize_c:
+    lda     fp_c+2
+    bmi     @round
+@norm_loop:
+    jsr     fp_shift_left_c
+    dec     fp_c+1
+    lda     fp_c+2
+    bpl     @norm_loop
+@round:
+    jsr     fp_round_c
+    jsr     fp_bump_c
+    rts
+
+fp_align_ab:
+    lda     fp_a+1
+    cmp     fp_b+1
+    beq     @aligned
+    bcc     @a_smaller
+@b_smaller:
+    jsr     fp_shift_right_b
+    inc     fp_b+1
+    lda     fp_b+1
+    cmp     fp_a+1
+    bne     @b_smaller
+    rts
+@a_smaller:
+    jsr     fp_shift_right_a
+    inc     fp_a+1
+    lda     fp_a+1
+    cmp     fp_b+1
+    bne     @a_smaller
+@aligned:
+    rts
+
+fp_add_mant:
+    jsr     fp_align_ab
+    lda     fp_a+1
+    sta     fp_c+1
+    clc
+    lda     fp_a+5
+    adc     fp_b+5
+    sta     fp_c+5
+    lda     fp_a+4
+    adc     fp_b+4
+    sta     fp_c+4
+    lda     fp_a+3
+    adc     fp_b+3
+    sta     fp_c+3
+    lda     fp_a+2
+    adc     fp_b+2
+    sta     fp_c+2
+    jsr     fp_bump_c
+@add_norm:
+    jmp     fp_finish_c
+
+fp_sub_mant:
+    jsr     fp_align_ab
+    lda     fp_a+1
+    sta     fp_c+1
+    ; Apple SUBFL computes work2 - work1; A is work1 and B is work2.
+    sec
+    lda     fp_b+5
+    sbc     fp_a+5
+    sta     fp_c+5
+    lda     fp_b+4
+    sbc     fp_a+4
+    sta     fp_c+4
+    lda     fp_b+3
+    sbc     fp_a+3
+    sta     fp_c+3
+    lda     fp_b+2
+    sbc     fp_a+2
+    sta     fp_c+2
+    lda     fp_c+2
+    ora     fp_c+3
+    ora     fp_c+4
+    ora     fp_c+5
+    bne     @sub_norm
+    jsr     fp_zero_c
+    lda     #0
+    sta     fp_c                    ; zero has no sign
+    rts
+@sub_norm:
+    jmp     fp_normalize_c
+
+; Compare absolute magnitudes.  call_tmp = 1 when |A| > |B| (the Apple
+; C_S_FL swap condition), otherwise 0; call_tmp = 0 also covers equality.
+fp_cmp_abs:
+    lda     fp_a+1
+    cmp     fp_b+1
+    bcc     @mag_not_greater
+    bne     @mag_greater
+    lda     fp_a+2
+    cmp     fp_b+2
+    bcc     @mag_not_greater
+    bne     @mag_greater
+    lda     fp_a+3
+    cmp     fp_b+3
+    bcc     @mag_not_greater
+    bne     @mag_greater
+    lda     fp_a+4
+    cmp     fp_b+4
+    bcc     @mag_not_greater
+    bne     @mag_greater
+    lda     fp_a+5
+    cmp     fp_b+5
+    bcc     @mag_not_greater
+    bne     @mag_greater
+@mag_not_greater:
+    lda     #0
+    sta     call_tmp
+    rts
+@mag_greater:
+    lda     #1
+    sta     call_tmp
+    rts
+
+fp_mul:
+    lda     fp_a+1
+    bne     @mul_a_ok
+    jmp     @mul_zero
+@mul_a_ok:
+    lda     fp_b+1
+    bne     @mul_nonzero
+    jmp     @mul_zero
+@mul_nonzero:
+    lda     fp_a
+    eor     fp_b
+    sta     fp_tmp                  ; result sign
+    lda     fp_a+1
+    clc
+    adc     fp_b+1
+    sec
+    sbc     #127                    ; bias adjustment
+    sta     fp_tmp+1                ; result exponent
+    lda     #0
+    sta     fp_c+2
+    sta     fp_c+3
+    sta     fp_c+4
+    sta     fp_c+5
+    ldx     #24
+@mul_loop:
+    lda     fp_a+2                  ; shift multiplicand right 24 bits
+    lsr     a
+    sta     fp_a+2
+    lda     fp_a+3
+    ror     a
+    sta     fp_a+3
+    lda     fp_a+4
+    ror     a
+    sta     fp_a+4
+    bcc     @mul_next
+    clc                             ; add multiplicand to the result
+    lda     fp_c+4
+    adc     fp_b+4
+    sta     fp_c+4
+    lda     fp_c+3
+    adc     fp_b+3
+    sta     fp_c+3
+    lda     fp_c+2
+    adc     fp_b+2
+    sta     fp_c+2
+@mul_next:
+    dex
+    beq     @mul_done
+    lda     fp_c+2                  ; shift accumulated result right, carrying in the add bit
+    ror     a
+    sta     fp_c+2
+    lda     fp_c+3
+    ror     a
+    sta     fp_c+3
+    lda     fp_c+4
+    ror     a
+    sta     fp_c+4
+    lda     fp_c+5
+    ror     a
+    sta     fp_c+5
+    bcc     @mul_loop
+    lda     fp_c+5
+    ora     #1
+    sta     fp_c+5
+    jmp     @mul_loop
+@mul_done:
+    lda     fp_tmp
+    sta     fp_c
+    lda     fp_tmp+1
+    sta     fp_c+1
+    jmp     fp_finish_c
+@mul_zero:
+    jmp     fp_zero_c
+
 ;-------------------------------------------------------------------------------
 ; ABR - clear the sign bit of the real on TOS
 ;-------------------------------------------------------------------------------
@@ -2252,13 +2753,214 @@ P_FLO:
     jsr     push_fp_saved
     jmp     MAINLOOP
 
-; Still stubbed pending full FP work areas/arithmetic.
+;-------------------------------------------------------------------------------
+; ADR - add reals (tos-1 + tos)
+; SBR - subtract reals (tos-1 - tos)
+;-------------------------------------------------------------------------------
 P_ADR:
-P_DVR:
-P_MPR:
+    jsr     real_pop_a              ; TOS
+    jsr     real_pop_b              ; TOS-1
+    lda     fp_a+1
+    bne     @adr_a_ok
+    jsr     fp_copy_b_c
+    jmp     @adr_push
+@adr_a_ok:
+    lda     fp_b+1
+    bne     @adr_b_ok
+    jsr     fp_copy_a_c
+    jmp     @adr_push
+@adr_b_ok:
+    lda     fp_a
+    eor     fp_b
+    bmi     @adr_diff_signs
+    lda     fp_b                    ; result sign matches the operands
+    sta     fp_c
+    jsr     fp_add_mant
+    jmp     @adr_push
+@adr_diff_signs:
+    jsr     fp_cmp_abs
+    lda     call_tmp
+    bne     @adr_swap
+    lda     fp_b                    ; |A| <= |B|: sign of B wins
+    sta     fp_c
+    jsr     fp_sub_mant
+    jmp     @adr_push
+@adr_swap:
+    jsr     fp_swap_ab              ; make B the larger magnitude
+    lda     fp_b                    ; result sign comes from the larger operand
+    sta     fp_c
+    jsr     fp_sub_mant
+@adr_push:
+    jsr     push_fp_c
+    jmp     MAINLOOP
+
 P_SBR:
+    jsr     real_pop_a              ; subtrahend
+    jsr     real_pop_b              ; minuend
+    lda     fp_a+1
+    bne     @sbr_a_ok
+    jsr     fp_copy_b_c
+    jmp     @sbr_push
+@sbr_a_ok:
+    lda     fp_b+1
+    bne     @sbr_b_ok
+    jsr     fp_copy_a_c
+    lda     fp_c
+    eor     #$80                    ; 0 - x = -x
+    sta     fp_c
+    jmp     @sbr_push
+@sbr_b_ok:
+    lda     fp_a
+    eor     fp_b
+    bmi     @sbr_diff_signs
+    ; Same signs: |B| - |A|, with the sign of the larger operand (negated
+    ; when the subtrahend is larger).
+    jsr     fp_cmp_abs
+    lda     call_tmp
+    bne     @sbr_same_swap
+    lda     fp_b
+    sta     fp_c
+    jsr     fp_sub_mant
+    jmp     @sbr_push
+@sbr_same_swap:
+    jsr     fp_swap_ab
+    lda     fp_b
+    eor     #$80
+    sta     fp_c
+    jsr     fp_sub_mant
+    jmp     @sbr_push
+@sbr_diff_signs:
+    ; B - (-A) adds the magnitudes; the result keeps B's sign.
+    lda     fp_b
+    sta     fp_c
+    jsr     fp_add_mant
+@sbr_push:
+    jsr     push_fp_c
+    jmp     MAINLOOP
+
+;-------------------------------------------------------------------------------
+; MPR - multiply reals
+; SQR - square the real on TOS
+;-------------------------------------------------------------------------------
+P_MPR:
+    jsr     real_pop_a
+    jsr     real_pop_b
+    jsr     fp_mul
+    jsr     push_fp_c
+    jmp     MAINLOOP
+
 P_SQR:
+    jsr     real_pop_a
+    ldx     #5
+@copy_sqr:
+    lda     fp_a,x
+    sta     fp_b,x
+    dex
+    bpl     @copy_sqr
+    jsr     fp_mul
+    jsr     push_fp_c
+    jmp     MAINLOOP
+
+;-------------------------------------------------------------------------------
+; DVR - divide reals (tos-1 / tos)
+;-------------------------------------------------------------------------------
+fp_div:
+    lda     fp_a
+    eor     fp_b
+    sta     fp_c                    ; result sign
+
+    ; result exponent = exp(dividend) - exp(divisor) + 127
+    lda     #0
+    sta     fp_tmp
+    lda     fp_b+1
+    sec
+    sbc     fp_a+1
+    sta     fp_c+1
+    lda     #0
+    sbc     #0
+    sta     fp_tmp+1                ; sign extension of the exponent difference
+    clc
+    lda     fp_c+1
+    adc     #127
+    sta     fp_c+1
+    lda     fp_tmp+1
+    adc     #0
+    sta     fp_tmp+1
+    bne     @div_error
+    lda     fp_c+1
+    beq     @div_error
+    cmp     #255
+    beq     @div_error
+
+    lda     #0
+    sta     fp_c+2
+    sta     fp_c+3
+    sta     fp_c+4
+    sta     fp_c+5
+    ldx     #32
+@div_loop:
+    sec
+    lda     fp_b+5
+    sbc     fp_a+5
+    sta     fp_tmp+1
+    lda     fp_b+4
+    sbc     fp_a+4
+    sta     fp_tmp
+    lda     fp_b+3
+    sbc     fp_a+3
+    tay
+    lda     fp_b+2
+    sbc     fp_a+2
+    bcc     @div_shift              ; borrow: quotient bit is 0
+    sta     fp_b+2                  ; no borrow: keep the reduced dividend
+    sty     fp_b+3
+    lda     fp_tmp
+    sta     fp_b+4
+    lda     fp_tmp+1
+    sta     fp_b+5
+@div_shift:
+    rol     fp_c+5
+    rol     fp_c+4
+    rol     fp_c+3
+    rol     fp_c+2
+    dex
+    bne     @div_loop
+    jsr     fp_finish_c
+    clc
+    rts
+@div_error:
+    sec
+    rts
+
+P_DVR:
+    jsr     real_pop_a              ; divisor
+    jsr     real_pop_b              ; dividend
+    lda     fp_a+1
+    bne     @dvr_a_ok
+    lda     #ERR_DIV0
+    jsr     set_exec_error
+    jmp     MAINLOOP
+@dvr_a_ok:
+    lda     fp_b+1
+    bne     @dvr_b_ok
+    jsr     fp_zero_c
+    jsr     push_fp_c
+    jmp     MAINLOOP
+@dvr_b_ok:
+    jsr     fp_div
+    bcs     @dvr_float_error
+    jsr     push_fp_c
+    jmp     MAINLOOP
+@dvr_float_error:
+    lda     #ERR_FLOAT
+    jsr     set_exec_error
+    jmp     MAINLOOP
+
+; Packed-array constants share the string-constant loader near P_LSA.
 P_LPA:
+    lda     #0
+    sta     str_mode
+    jsr     load_str_const
     jmp     MAINLOOP
 
 ;===============================================================================
@@ -3121,7 +3823,7 @@ P_LDP:
     cpx     #0
     beq     @ldp_mask
 @ldp_shift:
-    ror     int_tmp+1
+    lsr     int_tmp+1               ; 16-bit logical shift right
     ror     int_tmp
     dex
     bne     @ldp_shift
@@ -3517,26 +4219,172 @@ P_LNOT:
     jmp     MAINLOOP
 
 P_LSA:
-    ; Load string address (approx): push address of inline string bytes
+    lda     #1
+    sta     str_mode
+    jsr     load_str_const
+    jmp     MAINLOOP
+
+;-------------------------------------------------------------------------------
+; find_str_const - locate an inline string/array already copied for this
+; procedure.  On return str_found is either the 4-byte program-stack header
+; or 0.  The header layout is: code pointer (2), link pointer (2).
+;-------------------------------------------------------------------------------
+find_str_const:
+    lda     STRP
+    sta     str_found
+    lda     STRP+1
+    sta     str_found+1
+@find_loop:
+    lda     str_found+1
+    bne     @find_check
+    lda     str_found
+    bne     @find_check
+    rts                             ; end of list, str_found = 0
+@find_check:
+    ldy     #0
+    lda     (str_found),y
+    cmp     IPC
+    bne     @find_next
+    iny
+    lda     (str_found),y
+    cmp     IPC+1
+    bne     @find_next
+    rts                             ; found: str_found points to the header
+@find_next:
+    ldy     #2
+    lda     (str_found),y
+    sta     str_link
+    iny
+    lda     (str_found),y
+    sta     str_link+1
+    lda     str_link
+    sta     str_found
+    lda     str_link+1
+    sta     str_found+1
+    jmp     @find_loop
+
+;-------------------------------------------------------------------------------
+; load_str_const - implement LPA (packed array) and LSA (constant string).
+; IPC points at the inline length byte on entry.  A copy is pushed onto the
+; program stack on first use and str_found is chained via STRP; on later use
+; only the saved evaluation-stack pointer is pushed.
+;-------------------------------------------------------------------------------
+load_str_const:
+    pla                             ; preserve the JSR return around eval pushes
+    sta     call_dest
+    pla
+    sta     call_dest+1
+    jsr     find_str_const
+    lda     IPC                     ; our dispatch leaves IPC on the length byte
+    sta     str_code
+    lda     IPC+1
+    sta     str_code+1
+    ldy     #0
+    lda     (IPC),y
+    sta     str_len
+    inc     IPC                     ; point at the first data byte
+    bne     :+
+    inc     IPC+1
+:
+    lda     str_mode
+    beq     @len_ready
+    inc     str_len                 ; strings copy the length byte as well
+@len_ready:
+    lda     str_found
+    ora     str_found+1
+    bne     @str_found
+
+    sec
+    lda     KP
+    sbc     str_len
+    sta     KP
+    lda     KP+1
+    sbc     #0
+    sta     KP+1
+    lda     KP
+    and     #$FE                    ; keep the packed data word-aligned
+    sta     KP
+
+    lda     KP+1                    ; evaluation stack gets &data
+    pha
+    lda     KP
+    pha
+
+    ldy     str_len
+    dey
+    bmi     @str_copied
+@str_copy_loop:
+    lda     (IPC),y
+    sta     (KP),y
+    dey
+    bpl     @str_copy_loop
+@str_copied:
+    sec
+    lda     KP
+    sbc     #4
+    sta     KP
+    lda     KP+1
+    sbc     #0
+    sta     KP+1
+
+    ldy     #0
+    lda     str_code                 ; code address of the inline constant
+    sta     (KP),y
+    iny
+    lda     str_code+1
+    sta     (KP),y
+    iny
+    lda     STRP                     ; previous constant header
+    sta     (KP),y
+    iny
+    lda     STRP+1
+    sta     (KP),y
+
+    lda     KP
+    sta     STRP
+    lda     KP+1
+    sta     STRP+1
+
+    sec
+    lda     KP
+    sbc     NP
+    lda     KP+1
+    sbc     NP+1
+    bcc     @str_overflow
+    jmp     @str_advance_ipc
+
+@str_found:
+    clc
+    lda     str_found
+    adc     #4                      ; skip the header to the saved pointer
+    sta     str_found
+    lda     str_found+1
+    adc     #0
+    sta     str_found+1
+    lda     str_found+1
+    pha
+    lda     str_found
+    pha
+
+@str_advance_ipc:
     clc
     lda     IPC
-    adc     #1
-    tay
+    adc     str_len
+    sta     IPC
     lda     IPC+1
     adc     #0
-    pha                     ; high
-    tya
-    pha                     ; low
-    ; skip string data: first byte is length (common)
-    ldy     #0
-    lda     (IPC), y
-    clc
-    adc     #1
-    adc     IPC
-    sta     IPC
-    bcc     :+
-    inc     IPC+1
-:   jmp     MAINLOOP
+    sta     IPC+1
+    jmp     @str_return
+
+@str_overflow:
+    lda     #ERR_STRGOVF
+    jsr     set_exec_error
+@str_return:
+    lda     call_dest+1
+    pha
+    lda     call_dest
+    pha
+    rts
 
 P_LAE:
     ; Load address extended (segment number, offset)
